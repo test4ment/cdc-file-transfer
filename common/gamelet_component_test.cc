@@ -71,6 +71,7 @@ TEST_F(GameletComponentTest, EqualityOperators_DevelopmentVersion) {
   b.size = size2;
   b.build_version = "Specified";
   EXPECT_TRUE(!(a == b) && a != b);
+  EXPECT_TRUE(!(b == a) && b != a);
 
   a.build_version = "Specified";
   EXPECT_TRUE(a == b && !(a != b));

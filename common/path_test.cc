@@ -240,6 +240,15 @@ TEST_F(PathTest, ExpandPathVariables) {
   path = "%unrelated%\\fOo";
   EXPECT_OK(path::ExpandPathVariables(&path));
   EXPECT_EQ(path, "%unrelated%\\fOo") << path;
+
+  path = "~";
+  EXPECT_OK(path::ExpandPathVariables(&path));
+  EXPECT_TRUE(absl::StartsWith(path, "C:\\Users\\")) << path;
+
+  path = "~\\fOo";
+  EXPECT_OK(path::ExpandPathVariables(&path));
+  EXPECT_TRUE(absl::StartsWith(path, "C:\\Users\\")) << path;
+  EXPECT_TRUE(absl::EndsWith(path, "\\fOo")) << path;
 #else
   std::string path = u8"fooU0001F964";
   EXPECT_OK(path::ExpandPathVariables(&path));
@@ -1481,6 +1490,24 @@ TEST_F(PathTest, ChangeMode_DoesNotExist) {
   absl::Status status = path::ChangeMode(path, 0);
   EXPECT_NOT_OK(status);
   EXPECT_TRUE(absl::StrContains(status.message(), "No such file"));
+}
+
+TEST_F(PathTest, UnicodeFileOperations) {
+  const std::string unicode_src =
+      path::Join(base_dir_, u8"unicode_src_\U0001F964.txt");
+  const std::string unicode_dst =
+      path::Join(base_dir_, u8"unicode_dst_\U0001F964.txt");
+
+  EXPECT_OK(path::WriteFile(unicode_src, "hello"));
+  path::Stats stats;
+  EXPECT_OK(path::GetStats(unicode_src, &stats));
+  EXPECT_OK(path::ChangeMode(unicode_src, stats.mode & ~path::MODE_IWUSR));
+  EXPECT_OK(path::ChangeMode(unicode_src, stats.mode | path::MODE_IWUSR));
+  EXPECT_OK(path::RenameFile(unicode_src, unicode_dst));
+  EXPECT_FALSE(path::Exists(unicode_src));
+  EXPECT_TRUE(path::Exists(unicode_dst));
+  EXPECT_OK(path::RemoveFile(unicode_dst));
+  EXPECT_FALSE(path::Exists(unicode_dst));
 }
 
 TEST_F(PathTest, RemoveDirRec_Success) {

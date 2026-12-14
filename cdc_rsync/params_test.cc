@@ -249,6 +249,27 @@ TEST_F(ParamsTest, ParseDoesNotThinkDriveIsAHost) {
   EXPECT_TRUE(parameters_.user_host.empty());
 }
 
+TEST_F(ParamsTest, ParseRemoteWindowsDestination) {
+  const char* argv[] = {"cdc_rsync.exe", kSrc, "user@winhost:C:\\foo\\bar",
+                        NULL};
+  EXPECT_TRUE(Parse(static_cast<int>(std::size(argv)) - 1, argv, &parameters_));
+  EXPECT_EQ(parameters_.user_host, "user@winhost");
+  EXPECT_EQ(parameters_.destination, "C:\\foo\\bar");
+
+  const char* argv2[] = {"cdc_rsync.exe", kSrc, "winhost:D:/dest", NULL};
+  EXPECT_TRUE(
+      Parse(static_cast<int>(std::size(argv2)) - 1, argv2, &parameters_));
+  EXPECT_EQ(parameters_.user_host, "winhost");
+  EXPECT_EQ(parameters_.destination, "D:/dest");
+
+  const char* argv3[] = {"cdc_rsync.exe", kSrc,
+                         "user@192.168.1.5:%USERPROFILE%\\dest", NULL};
+  EXPECT_TRUE(
+      Parse(static_cast<int>(std::size(argv3)) - 1, argv3, &parameters_));
+  EXPECT_EQ(parameters_.user_host, "user@192.168.1.5");
+  EXPECT_EQ(parameters_.destination, "%USERPROFILE%\\dest");
+}
+
 TEST_F(ParamsTest, ParseWithoutParametersFailsOnMissingSourceAndDestination) {
   const char* argv[] = {"cdc_rsync.exe", NULL};
   EXPECT_FALSE(

@@ -50,11 +50,15 @@ ClientSocket::~ClientSocket() { Disconnect(); }
 
 // static
 absl::Status ClientSocket::WaitForConnection(int port, absl::Duration timeout) {
+  ClientSocket socket;
+  return socket.Connect(port, timeout);
+}
+
+absl::Status ClientSocket::Connect(int port, absl::Duration timeout) {
   assert(port != 0);
   Stopwatch timeout_timer;
-  ClientSocket socket;
   for (;;) {
-    absl::Status status = socket.Connect(port);
+    absl::Status status = Connect(port);
     if (status.ok()) {
       return absl::OkStatus();
     }
@@ -65,7 +69,7 @@ absl::Status ClientSocket::WaitForConnection(int port, absl::Duration timeout) {
           Tag::kConnectionTimeout);
     }
 
-    Util::Sleep(50);
+    Util::Sleep(10);
   }
 }
 

@@ -23,6 +23,7 @@
 #include <filesystem>  // NOLINT [We are not in google3]
 
 #include "absl/strings/ascii.h"
+#include "absl/strings/match.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/str_split.h"
 #include "common/buffer.h"
@@ -201,7 +202,13 @@ absl::Status GetKnownFolderPath(FolderId folder_id, std::string* path) {
 
 absl::Status ExpandPathVariables(std::string* path) {
 #if PLATFORM_WINDOWS
-  std::wstring wchar_path = Util::Utf8ToWideStr(*path);
+  std::string input = *path;
+  if (input == "~" || absl::StartsWith(input, "~\\") ||
+      absl::StartsWith(input, "~/")) {
+    input = "%USERPROFILE%" + input.substr(1);
+  }
+
+  std::wstring wchar_path = Util::Utf8ToWideStr(input);
 
   DWORD size = ::ExpandEnvironmentStrings(wchar_path.c_str(), nullptr, 0);
   if (size == 0) {
@@ -949,9 +956,15 @@ absl::Status FileSize(const std::string& path, uint64_t* size) {
 }
 
 absl::Status ChangeMode(const std::string& path, uint16_t mode) {
+#if PLATFORM_WINDOWS
+  if (_wchmod(Util::Utf8ToWideStr(path).c_str(), mode) != 0) {
+    return MakeStatus("chmod() failed: %s", Util::GetLastStrError());
+  }
+#else
   if (_chmod(path.c_str(), mode) != 0) {
     return MakeStatus("chmod() failed: %s", Util::GetLastStrError());
   }
+#endif
   return absl::OkStatus();
 }
 
@@ -1038,9 +1051,16 @@ absl::Status CreateDirRec(const std::string& path) {
 
 absl::Status RenameFile(const std::string& from_path,
                         const std::string& to_path) {
+#if PLATFORM_WINDOWS
+  if (_wrename(Util::Utf8ToWideStr(from_path).c_str(),
+               Util::Utf8ToWideStr(to_path).c_str()) != 0) {
+    return MakeStatus("rename() failed: %s.", Util::GetLastStrError());
+  }
+#else
   if (rename(from_path.c_str(), to_path.c_str()) != 0) {
     return MakeStatus("rename() failed: %s.", Util::GetLastStrError());
   }
+#endif
   return absl::OkStatus();
 }
 
@@ -1071,20 +1091,26 @@ absl::Status RemoveDirRec(const std::string& path) {
 
 absl::Status RemoveFile(const std::string& path) {
 #if PLATFORM_WINDOWS
+  std::wstring wide_path = Util::Utf8ToWideStr(path);
   // On Linux, remove() removes also empty directories.
   // On Windows, special handling of empty-directory deletion is required.
   if (DirExists(path)) {
-    if (_rmdir(path.c_str()) != 0 && errno != ENOENT) {
+    if (_wrmdir(wide_path.c_str()) != 0 && errno != ENOENT) {
       return MakeStatus("_rmdir() failed: %s.", Util::GetLastStrError());
     }
     return absl::OkStatus();
   }
-#endif
 
+  if (_wremove(wide_path.c_str()) != 0 && errno != ENOENT) {
+    return MakeStatus("remove() failed: %s.", Util::GetLastStrError());
+  }
+  return absl::OkStatus();
+#else
   if (remove(path.c_str()) != 0 && errno != ENOENT) {
     return MakeStatus("remove() failed: %s.", Util::GetLastStrError());
   }
   return absl::OkStatus();
+#endif
 }
 
 absl::Status ReplaceFile(const std::string& path,

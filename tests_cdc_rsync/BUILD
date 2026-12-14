@@ -38,6 +38,8 @@ cc_binary(
         "//cdc_rsync_server:unzstd_stream",
         "//common:fake_socket",
         "//common:path_filter",
+        "//common:status_test_macros",
+        "//common:stub_process",
         "//common:test_main",
         "//common:testing_clock",
     ],

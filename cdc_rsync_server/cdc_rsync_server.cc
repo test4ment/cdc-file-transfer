@@ -157,6 +157,11 @@ class PatchTask : public Task {
       mode_or_bits |= path::Mode::MODE_IWUSR;
     }
 
+    status_ = path::SetFileTime(target_filepath_, file_.client_modified_time);
+    if (!status_.ok()) {
+      return;
+    }
+
     // Restore mode, possibly adding executable bit and user write bit.
     status_ = path::ChangeMode(target_filepath_, stats.mode | mode_or_bits);
     if (!status_.ok()) {
@@ -164,8 +169,6 @@ class PatchTask : public Task {
           WrapStatus(status_, "ChangeMode() failed for '%s'", base_filepath_);
       return;
     }
-
-    status_ = path::SetFileTime(target_filepath_, file_.client_modified_time);
   }
 
   const std::string base_filepath_;
@@ -429,11 +432,17 @@ absl::Status CdcRsyncServer::HandleSetOptions() {
     path::EnsureEndsWithPathSeparator(&copy_dest_);
   }
 
-  // Expand e.g. ~.
+  // Expand e.g. ~ or %USERPROFILE%.
   status = path::ExpandPathVariables(&destination_);
   if (!status.ok()) {
     return WrapStatus(status, "Failed to expand destination '%s'",
                       destination_);
+  }
+  if (!copy_dest_.empty()) {
+    status = path::ExpandPathVariables(&copy_dest_);
+    if (!status.ok()) {
+      return WrapStatus(status, "Failed to expand copy_dest '%s'", copy_dest_);
+    }
   }
 
   assert(path_filter_.IsEmpty());
@@ -693,11 +702,9 @@ absl::Status CdcRsyncServer::HandleSendMissingFileData() {
 
     // Make directory.
     std::string dir = path::DirName(filepath);
-    std::error_code error_code;
     status = path::CreateDirRec(dir);
     if (!status.ok()) {
-      return MakeStatus("Failed to create directory %s: %s", dir,
-                        error_code.message());
+      return WrapStatus(status, "Failed to create directory '%s'", dir);
     }
 
     // Receive file data.

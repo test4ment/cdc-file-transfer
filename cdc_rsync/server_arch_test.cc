@@ -15,6 +15,10 @@
 #include "cdc_rsync/server_arch.h"
 
 #include "absl/strings/match.h"
+#include "common/log.h"
+#include "common/remote_util.h"
+#include "common/status_test_macros.h"
+#include "common/stub_process.h"
 #include "gtest/gtest.h"
 
 namespace cdc_ft {
@@ -52,6 +56,13 @@ TEST(ServerArchTest, GuessesWindowsIfPathOnlyHasBackSlashes) {
             kWindows);
 }
 
+TEST(ServerArchTest, GuessesWindowsIfPathStartsWithEnvVar) {
+  EXPECT_EQ(ServerArch::GuessFromDestination("%USERPROFILE%").GetType(),
+            kWindows);
+  EXPECT_EQ(ServerArch::GuessFromDestination("%TEMP%\\dest").GetType(),
+            kWindows);
+}
+
 TEST(ServerArchTest, GuessesLinuxByDefault) {
   EXPECT_EQ(ServerArch::GuessFromDestination("/mixed\\path").GetType(), kLinux);
   EXPECT_EQ(ServerArch::GuessFromDestination("/mixed\\path").GetType(), kLinux);
@@ -86,6 +97,7 @@ TEST(ServerArchTest, GetStartServerCommand) {
       ServerArch(kWindows, kNoGuess).GetStartServerCommand(123, "foo bar");
   EXPECT_TRUE(absl::StrContains(cmd, "123"));
   EXPECT_TRUE(absl::StrContains(cmd, "cdc_rsync_server.exe foo bar"));
+  EXPECT_TRUE(absl::StrContains(cmd, "exit $LASTEXITCODE"));
 
   cmd = ServerArch(kLinux, kNoGuess).GetStartServerCommand(123, "foo bar");
   EXPECT_TRUE(absl::StrContains(cmd, "123"));
@@ -95,9 +107,60 @@ TEST(ServerArchTest, GetStartServerCommand) {
 TEST(ServerArchTest, GetDeployReplaceCommand) {
   std::string cmd = ServerArch(kWindows, kNoGuess).GetDeploySftpCommands();
   EXPECT_TRUE(absl::StrContains(cmd, "cdc_rsync_server.exe"));
+  EXPECT_TRUE(absl::StrContains(cmd, "-rm cdc_rsync_server.exe\n"));
+  EXPECT_FALSE(absl::StrContains(cmd, "\nchmod 755 "));
 
   cmd = ServerArch(kLinux, kNoGuess).GetDeploySftpCommands();
   EXPECT_TRUE(absl::StrContains(cmd, "cdc_rsync_server"));
+  EXPECT_TRUE(absl::StrContains(cmd, "\nchmod 755 "));
+}
+
+TEST(ServerArchTest, DetectFromRemoteDevice_WindowsProcArch) {
+  Log::Initialize(std::make_unique<ConsoleLog>(LogLevel::kWarning));
+  StubProcessFactory process_factory;
+  process_factory.SetProcessOutput("uname", "", "'uname' is not recognized", 1);
+  process_factory.SetProcessOutput("set PROCESSOR_ARCHITECTURE",
+                                   "PROCESSOR_ARCHITECTURE=AMD64\r\n", "", 0);
+  RemoteUtil remote_util("user@winhost", /*verbosity=*/0, /*quiet=*/true,
+                         &process_factory, /*forward_output_to_log=*/false);
+
+  absl::StatusOr<ServerArch> arch =
+      ServerArch::DetectFromRemoteDevice(&remote_util);
+  ASSERT_OK(arch);
+  EXPECT_EQ(arch->GetType(), kWindows);
+  EXPECT_FALSE(arch->IsGuess());
+  Log::Shutdown();
+}
+
+TEST(ServerArchTest, DetectFromRemoteDevice_WindowsMingwUname) {
+  Log::Initialize(std::make_unique<ConsoleLog>(LogLevel::kWarning));
+  StubProcessFactory process_factory;
+  process_factory.SetProcessOutput("uname", "MINGW64_NT-10.0-19045 x86_64\n",
+                                   "", 0);
+  RemoteUtil remote_util("user@winhost", /*verbosity=*/0, /*quiet=*/true,
+                         &process_factory, /*forward_output_to_log=*/false);
+
+  absl::StatusOr<ServerArch> arch =
+      ServerArch::DetectFromRemoteDevice(&remote_util);
+  ASSERT_OK(arch);
+  EXPECT_EQ(arch->GetType(), kWindows);
+  EXPECT_FALSE(arch->IsGuess());
+  Log::Shutdown();
+}
+
+TEST(ServerArchTest, DetectFromRemoteDevice_LinuxUname) {
+  Log::Initialize(std::make_unique<ConsoleLog>(LogLevel::kWarning));
+  StubProcessFactory process_factory;
+  process_factory.SetProcessOutput("uname", "Linux x86_64\n", "", 0);
+  RemoteUtil remote_util("user@linuxhost", /*verbosity=*/0, /*quiet=*/true,
+                         &process_factory, /*forward_output_to_log=*/false);
+
+  absl::StatusOr<ServerArch> arch =
+      ServerArch::DetectFromRemoteDevice(&remote_util);
+  ASSERT_OK(arch);
+  EXPECT_EQ(arch->GetType(), kLinux);
+  EXPECT_FALSE(arch->IsGuess());
+  Log::Shutdown();
 }
 
 }  // namespace

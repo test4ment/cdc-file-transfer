@@ -13,3 +13,4 @@ dependencies
 bazel-*
 user.bazelrc
 *.pyc
+build/

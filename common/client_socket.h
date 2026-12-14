@@ -36,6 +36,11 @@ class ClientSocket : public Socket {
   // Connects to localhost on |port|.
   absl::Status Connect(int port);
 
+  // Polls until a connection to localhost on |port| succeeds or |timeout|
+  // expires. Returns DeadlineExceededError with Tag::kConnectionTimeout on
+  // timeout.
+  absl::Status Connect(int port, absl::Duration timeout);
+
   // Disconnects again. No-op if not connected.
   void Disconnect();
 

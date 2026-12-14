@@ -165,27 +165,24 @@ In one case, the game is streamed via `sshfs`, in the other case we use
 
 | `cdc_rsync`                  | From                 | To                   |
 |:-----------------------------|:--------------------:|:--------------------:|
-| Windows x86_64               | &check;              | &check; <sup>1</sup> |
-| Ubuntu 22.04 x86_64          | &cross; <sup>2</sup> | &check;              |
+| Windows x86_64               | &check;              | &check;              |
+| Ubuntu 22.04 x86_64          | &cross; <sup>1</sup> | &check;              |
 | Ubuntu 22.04 aarch64         | &cross;              | &cross;              |
-| macOS 13 x86_64 <sup>3</sup> | &cross;              | &cross;              |
-| macOS 13 aarch64 <sup>3</sup>| &cross;              | &cross;              |
+| macOS 13 x86_64 <sup>2</sup> | &cross;              | &cross;              |
+| macOS 13 aarch64 <sup>2</sup>| &cross;              | &cross;              |
 
 | `cdc_stream`                 | From                 | To                   |
 |:-----------------------------|:--------------------:|:--------------------:|
 | Windows x86_64               | &check;              | &cross;              |
 | Ubuntu 22.04 x86_64          | &cross;              | &check;              |
 | Ubuntu 22.04 aarch64         | &cross;              | &cross;              |
-| macOS 13 x86_64 <sup>3</sup> | &cross;              | &cross;              |
-| macOS 13 aarch64 <sup>3</sup>| &cross;              | &cross;              |
+| macOS 13 x86_64 <sup>2</sup> | &cross;              | &cross;              |
+| macOS 13 aarch64 <sup>2</sup>| &cross;              | &cross;              |
 
 <span style="font-size: 0.8rem">
 
-<sup>1</sup> Only local syncs, e.g. `cdc_rsync C:\src\* C:\dst`. Support for
-remote syncs is being added, see
-[#61](https://github.com/google/cdc-file-transfer/issues/61).  
-<sup>2</sup> See [#56](https://github.com/google/cdc-file-transfer/issues/56).  
-<sup>3</sup> See [#62](https://github.com/google/cdc-file-transfer/issues/62).
+<sup>1</sup> See [#56](https://github.com/google/cdc-file-transfer/issues/56).  
+<sup>2</sup> See [#62](https://github.com/google/cdc-file-transfer/issues/62).
 
 </span>
 
@@ -233,11 +230,17 @@ The two tools CDC RSync and CDC Stream can be built and used independently.
   ```
   bazel build --config linux --compilation_mode=opt --linkopt=-Wl,--strip-all --copt=-fdata-sections --copt=-ffunction-sections --linkopt=-Wl,--gc-sections //cdc_rsync_server
   ```
-* On a Windows device, build the Windows components
+* On a Windows device, build the Windows components (including `cdc_rsync_server.exe` for local and remote Windows-to-Windows syncs)
   ```
-  bazel build --config windows --compilation_mode=opt --copt=/GL //cdc_rsync
+  bazel build --config windows --compilation_mode=opt --copt=/GL //cdc_rsync //cdc_rsync_server
   ```
-* Copy the Linux build output file `cdc_rsync_server` from 
+  Copy `bazel-bin\cdc_rsync_server\cdc_rsync_server.exe` to `bazel-bin\cdc_rsync`.
+* Alternatively, on Windows with MSVC + CMake + Ninja (after initializing `third_party/absl`, `third_party/protobuf`, `third_party/googletest`):
+  ```
+  cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+  cmake --build build --target cdc_rsync cdc_rsync_server
+  ```
+* For syncing to Linux, copy the Linux build output file `cdc_rsync_server` from 
   `bazel-bin/cdc_rsync_server` to `bazel-bin\cdc_rsync` on the Windows machine.
 
 ### CDC Stream
@@ -332,7 +335,12 @@ To get per file progress, add `-v`:
 ```
 cdc_rsync C:\path\to\assets\* user@linux.device.com:~/assets -vr
 ```
-The tool also supports local syncs:
+The tool also supports remote Windows-to-Windows syncs (requires OpenSSH Server
+on the remote Windows device and `cdc_rsync_server.exe` next to `cdc_rsync.exe`):
+```
+cdc_rsync C:\path\to\assets\* user@windows.device.com:C:\path\to\destination -vr
+```
+And local syncs:
 ```
 cdc_rsync C:\path\to\assets\* C:\path\to\destination -vr
 ```

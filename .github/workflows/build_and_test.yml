@@ -64,7 +64,7 @@ jobs:
           key: ${{ runner.os }}-bazel-cache-fastbuild-${{ env.date }}
 
       - name: Build (fastbuild)
-        run: bazel build --config=windows --disk_cache=bazel-cache //cdc_rsync //cdc_stream //tests_common //tests_cdc_stream //tests_cdc_rsync
+        run: bazel build --config=windows --disk_cache=bazel-cache //cdc_rsync //cdc_rsync_server //cdc_stream //tests_common //tests_cdc_stream //tests_cdc_rsync
 
       - name: Test (fastbuild)
         run: |

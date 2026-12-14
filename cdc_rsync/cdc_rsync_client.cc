@@ -130,10 +130,10 @@ absl::Status CdcRsyncClient::Run() {
 
   // Start the server process.
   absl::Status status = StartServer(server_arch);
-  if (HasTag(status, Tag::kDeployServer) && server_arch.IsGuess() &&
-      server_exit_code_ != kServerExitCodeOutOfDate) {
-    // Server couldn't be run, e.g. not found or failed to start.
-    // Check whether we guessed the arch type wrong and try again.
+  if ((HasTag(status, Tag::kDeployServer) || absl::IsNotFound(status)) &&
+      server_arch.IsGuess() && server_exit_code_ != kServerExitCodeOutOfDate) {
+    // Server couldn't be run, e.g. not found (locally or remotely) or failed to
+    // start. Check whether we guessed the arch type wrong and try again.
     // Note that in case of a local sync, or if the server actively reported
     // that it's out-dated, there's no need to detect the arch.
     LOG_DEBUG(
@@ -191,6 +191,14 @@ absl::Status CdcRsyncClient::Run() {
 absl::Status CdcRsyncClient::StartServer(const ServerArch& arch) {
   assert(!server_process_);
 
+  // Reset state from any previous attempt (e.g. wrong arch guess or redeploy).
+  server_output_.clear();
+  server_error_.clear();
+  server_exit_code_ = 0;
+  server_listen_port_ = 0;
+  is_server_stdout_error_ = false;
+  is_server_stderr_error_ = false;
+
   // Components are expected to reside in the same dir as the executable.
   std::string component_dir;
   absl::Status status = path::GetExeDir(&component_dir);
@@ -202,10 +210,10 @@ absl::Status CdcRsyncClient::StartServer(const ServerArch& arch) {
   status = GameletComponent::Get(
       {path::Join(component_dir, arch.CdcServerFilename())}, &components);
   if (!status.ok()) {
-    return MakeStatus(
+    return absl::NotFoundError(absl::StrFormat(
         "Required instance component not found. Make sure the file "
         "%s resides in the same folder as %s.",
-        arch.CdcServerFilename(), ServerArch::CdcRsyncFilename());
+        arch.CdcServerFilename(), ServerArch::CdcRsyncFilename()));
   }
   std::string component_args = GameletComponent::ToCommandLineArgs(components);
 
@@ -225,12 +233,18 @@ absl::Status CdcRsyncClient::StartServer(const ServerArch& arch) {
     RETURN_IF_ERROR(path::GetExeDir(&exe_dir), "Failed to get exe directory");
 
     std::string server_path = path::Join(exe_dir, arch.CdcServerFilename());
-    start_info.command = absl::StrFormat("%s %s", server_path, component_args);
+    start_info.command = absl::StrFormat(
+        "%s %s", RemoteUtil::QuoteForWindows(server_path), component_args);
   }
 
-  // Capture stdout, but forward to stdout for debugging purposes.
+  // Capture stdout and stderr so we can parse the server port and error
+  // messages (Linux SSH -tt merges stderr into stdout; Windows SSH -T and local
+  // syncs emit stderr separately).
   start_info.stdout_handler = [this](const char* data, size_t /*data_size*/) {
     return HandleServerOutput(data);
+  };
+  start_info.stderr_handler = [this](const char* data, size_t /*data_size*/) {
+    return HandleServerError(data);
   };
 
   std::unique_ptr<Process> srv_process = process_factory_.Create(start_info);
@@ -297,11 +311,12 @@ absl::Status CdcRsyncClient::StartServer(const ServerArch& arch) {
     start_info.forward_output_to_log = true;
     fwd_process = process_factory_.Create(start_info);
     RETURN_IF_ERROR(fwd_process->Start(),
-                    "Failed to start cdc_rsync_server process");
+                    "Failed to start port forwarding process");
   }
 
-  // Wait for port forwarding to be up.
-  RETURN_IF_ERROR(ClientSocket::WaitForConnection(
+  // Connect to the server (directly for local syncs, or through SSH port
+  // forwarding for remote syncs).
+  RETURN_IF_ERROR(socket_.Connect(
       local_port, absl::Seconds(options_.connection_timeout_sec)));
 
   server_process_ = std::move(srv_process);
@@ -331,35 +346,55 @@ absl::Status CdcRsyncClient::StopServer() {
 }
 
 absl::Status CdcRsyncClient::HandleServerOutput(const char* data) {
+  return HandleServerStream(data, /*is_stderr=*/false);
+}
+
+absl::Status CdcRsyncClient::HandleServerError(const char* data) {
+  return HandleServerStream(data, /*is_stderr=*/true);
+}
+
+absl::Status CdcRsyncClient::HandleServerStream(const char* data,
+                                                bool is_stderr) {
   // Note: This is called from a background thread!
 
-  // Handle server error messages. Unfortunately, if the server prints to
-  // stderr, the ssh process does not write it to its stderr, but to stdout, so
-  // we have to jump through hoops to read the error. We use a marker char for
-  // the start of the error message:
-  //   This is stdout \x1e This is stderr \x1e This is stdout again
-  std::string stdout_data_storage;
-  const char* stdout_data = data;
-  if (is_server_error_ || strchr(data, kServerErrorMarker)) {
+  // Handle server error messages. On Linux SSH (-tt), server stderr is merged
+  // into stdout; on Windows SSH (-T) and local syncs, it arrives on stderr.
+  // We use a marker char for the start/end of the error message:
+  //   This is output \x1e This is stderr \x1e This is output again
+  bool& is_server_error =
+      is_stderr ? is_server_stderr_error_ : is_server_stdout_error_;
+  std::string output_data_storage;
+  const char* output_data = data;
+  if (is_server_error || strchr(data, kServerErrorMarker)) {
     // Only run this expensive code if necessary.
     std::vector<std::string> parts =
         absl::StrSplit(data, absl::ByChar(kServerErrorMarker));
     for (size_t n = 0; n < parts.size(); ++n) {
-      if (is_server_error_) {
+      if (is_server_error) {
         server_error_.append(parts[n]);
       } else {
-        stdout_data_storage.append(parts[n]);
+        output_data_storage.append(parts[n]);
       }
       if (n + 1 < parts.size()) {
-        is_server_error_ = !is_server_error_;
+        is_server_error = !is_server_error;
       }
     }
-    stdout_data = stdout_data_storage.c_str();
+    output_data = output_data_storage.c_str();
   }
 
-  printer_.Print(stdout_data, false, Util::GetConsoleWidth());
+  if (is_stderr) {
+    if (!options_.quiet && output_data[0] != '\0') {
+      fprintf(stderr, "%s", output_data);
+      fflush(stderr);
+    }
+    return absl::OkStatus();
+  }
+
+  if (output_data[0] != '\0') {
+    printer_.Print(output_data, false, Util::GetConsoleWidth());
+  }
   if (server_listen_port_ == 0) {
-    server_output_.append(stdout_data);
+    server_output_.append(output_data);
 
     // Parse port from "Port <n>: Server is listening".
     size_t listening_pos = server_output_.find("Server is listening");

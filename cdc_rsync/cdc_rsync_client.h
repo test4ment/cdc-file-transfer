@@ -82,8 +82,14 @@ class CdcRsyncClient {
   // Stops the server process.
   absl::Status StopServer();
 
-  // Handler for stdout and stderr data emitted by the server.
+  // Handler for stdout data emitted by the server.
   absl::Status HandleServerOutput(const char* data);
+
+  // Handler for stderr data emitted by the server.
+  absl::Status HandleServerError(const char* data);
+
+  // Shared handler for stdout/stderr data emitted by the server.
+  absl::Status HandleServerStream(const char* data, bool is_stderr);
 
   // Runs the rsync procedure.
   absl::Status Sync();
@@ -142,7 +148,8 @@ class CdcRsyncClient {
   std::string server_error_;   // while the server process is active.
   int server_exit_code_ = 0;
   std::atomic_int server_listen_port_{0};
-  bool is_server_error_ = false;
+  bool is_server_stdout_error_ = false;
+  bool is_server_stderr_error_ = false;
 
   // All source files found on the client.
   std::vector<ClientFileInfo> files_;

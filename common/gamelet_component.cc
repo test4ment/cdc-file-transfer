@@ -43,7 +43,7 @@ bool GameletComponent::operator==(const GameletComponent& other) const {
   // built locally, so that we can't compare build versions. Fall back to
   // comparing file_size and  modified_time.
   if (build_version != DEV_BUILD_VERSION &&
-      build_version != DEV_BUILD_VERSION) {
+      other.build_version != DEV_BUILD_VERSION) {
     return build_version == other.build_version;
   }
 
@@ -89,8 +89,8 @@ std::vector<GameletComponent> GameletComponent::FromCommandLineArgs(
     int argc, const char** argv) {
   std::vector<GameletComponent> components;
   for (int n = 0; n + 3 < argc; n += 4) {
-    components.emplace_back(argv[n], argv[n + 1], std::stol(argv[n + 2]),
-                            std::stol(argv[n + 3]));
+    components.emplace_back(argv[n], argv[n + 1], std::stoull(argv[n + 2]),
+                            static_cast<time_t>(std::stoll(argv[n + 3])));
   }
   return components;
 }

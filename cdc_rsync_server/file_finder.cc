@@ -43,7 +43,11 @@ absl::Status FileFinder::AddFiles(const std::string& base_dir, bool recursive,
   };
 
 #if PLATFORM_WINDOWS
-  // SearchFiles needs a wildcard on Windows. Currently only used for tests.
+  // Non-existent destination directories are expected on initial syncs.
+  if (!path::DirExists(base_dir)) {
+    return absl::OkStatus();
+  }
+  // SearchFiles needs a wildcard on Windows.
   absl::Status status =
       path::SearchFiles(path::Join(base_dir, "*"), recursive, handler);
 #elif PLATFORM_LINUX

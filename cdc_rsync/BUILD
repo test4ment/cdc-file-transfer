@@ -173,6 +173,10 @@ cc_test(
     srcs = ["server_arch_test.cc"],
     deps = [
         ":server_arch",
+        "//common:log",
+        "//common:remote_util",
+        "//common:status_test_macros",
+        "//common:stub_process",
         "//common:test_main",
         "@com_google_absl//absl/strings",
         "@com_google_googletest//:gtest",

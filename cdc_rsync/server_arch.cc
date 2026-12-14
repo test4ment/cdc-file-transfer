@@ -47,8 +47,11 @@ absl::StatusOr<ArchType> GetArchTypeFromUname(const std::string& uname_out) {
     }
   }
 
-  if (absl::StartsWith(uname_out, "MSYS_")) {
-    // Windows machine that happens to have Cygwin/MSYS on it. Check CPU type.
+  if (absl::StartsWith(uname_out, "MSYS_") ||
+      absl::StartsWith(uname_out, "MINGW") ||
+      absl::StartsWith(uname_out, "CYGWIN_")) {
+    // Windows machine that happens to have Cygwin/MSYS/Git Bash on it. Check
+    // CPU type.
     if (absl::StrContains(uname_out, "x86_64")) {
       return ArchType::kWindows_x86_64;
     }
@@ -97,6 +100,12 @@ ServerArch ServerArch::GuessFromDestination(const std::string& destination) {
   if (absl::StrContains(destination, "\\") &&
       !absl::StrContains(destination, "/")) {
     LOG_DEBUG("Guessed server arch type Windows based on backslashes");
+    return ServerArch(ArchType::kWindows_x86_64, /*is_guess=*/true);
+  }
+
+  // Path starting with %VAR% -> Windows.
+  if (absl::StartsWith(destination, "%")) {
+    LOG_DEBUG("Guessed server arch type Windows based on env var prefix");
     return ServerArch(ArchType::kWindows_x86_64, /*is_guess=*/true);
   }
 
@@ -217,10 +226,6 @@ std::string ServerArch::GetStartServerCommand(int exit_code_not_found,
   std::string server_path = RemoteToolsBinDir() + CdcServerFilename();
 
   if (IsWindowsArchType(type_)) {
-    // TODO(ljusten): On Windows, ssh does not seem to forward the Powershell
-    // exit code (exit_code_not_found) to the process. However, that's really
-    // a minor issue and means we display "Deploying server..." instead of
-    // "Server not deployed. Deploying...";
     return RemoteUtil::QuoteForWindows(
         absl::StrFormat("powershell -Command "
                         "Set-StrictMode -Version 2; "
@@ -228,7 +233,8 @@ std::string ServerArch::GetStartServerCommand(int exit_code_not_found,
                         "if (-not (Test-Path -Path '%s')) { "
                         "  exit %i; "
                         "} "
-                        "%s %s",
+                        "%s %s; "
+                        "exit $LASTEXITCODE",
                         server_path, exit_code_not_found, server_path, args));
   }
 
@@ -260,9 +266,16 @@ std::string ServerArch::GetDeploySftpCommands() const {
   const std::string server_temp_file = server_file + Util::GenerateUniqueId();
   commands += absl::StrFormat("put %s %s\n", server_file, server_temp_file);
 
-  // Restore permissions in case they changed and propagate temp file.
-  commands += absl::StrFormat("-chmod 755 %s\n", server_file);
-  commands += absl::StrFormat("chmod 755 %s\n", server_temp_file);
+  if (IsLinuxArchType(type_)) {
+    // Restore permissions in case they changed and make temp file executable.
+    commands += absl::StrFormat("-chmod 755 %s\n", server_file);
+    commands += absl::StrFormat("chmod 755 %s\n", server_temp_file);
+  } else if (IsWindowsArchType(type_)) {
+    // Clear read-only attribute if supported and remove any existing binary,
+    // because Windows SFTP rename fails when the target already exists.
+    commands += absl::StrFormat("-chmod 755 %s\n", server_file);
+    commands += absl::StrFormat("-rm %s\n", server_file);
+  }
   commands += absl::StrFormat("rename %s %s\n", server_temp_file, server_file);
 
   return commands;

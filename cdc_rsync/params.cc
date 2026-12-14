@@ -41,14 +41,16 @@ enum class OptionResult { kConsumedKey, kConsumedKeyValue, kError };
 const char kHelpText[] =
     R"(
 Matching files are skipped based on file size and modified time. For partially
-matching files only the differences are transferred. The destination directory
-can be the same Windows machine or a remote Windows or Linux device.
+matching files only the differences are transferred. Files can be synced
+locally, pushed to a remote Windows or Linux device, or pulled from a remote
+Windows or Linux device.
 
 Usage:
-  cdc_rsync [options] source [source]... [[user@]host:]destination
+  Push: cdc_rsync [options] source [source]... [[user@]host:]destination
+  Pull: cdc_rsync [options] [user@]host:source [[user@]host:source]... destination
 
 Parameters:
-  source                    Local file or directory to be copied or synced
+  source                    Local or remote file or directory to be copied or synced
   user                      Remote SSH user name
   host                      Remote host or IP address
   destination               Local or remote destination directory
@@ -128,10 +130,10 @@ OptionResult HandleFilterRuleFile(const std::string& option_name,
 }
 
 // Loads sources for --files-from option. |sources| must contain at most one
-// path and that path must be an existing directory. This directory is returned
-// in |sources_dir|. The method then loads all sources line-by-line from
-// |sources_file| and stores them into |sources|.
-bool LoadFilesFrom(const std::string& files_from,
+// path and, for local/push syncs, that path must be an existing directory. This
+// directory is returned in |sources_dir|. The method then loads all sources
+// line-by-line from |files_from| and stores them into |sources|.
+bool LoadFilesFrom(const std::string& files_from, bool pull,
                    std::vector<std::string>* sources,
                    std::string* sources_dir) {
   if (sources->size() > 1) {
@@ -141,7 +143,7 @@ bool LoadFilesFrom(const std::string& files_from,
         sources->size());
     return false;
   }
-  if (sources->size() == 1 && !path::DirExists(sources->at(0))) {
+  if (!pull && sources->size() == 1 && !path::DirExists(sources->at(0))) {
     PrintError(
         "The source '%s' must be an existing directory for the --files-from "
         "option",
@@ -149,7 +151,7 @@ bool LoadFilesFrom(const std::string& files_from,
     return false;
   }
   *sources_dir = sources->empty() ? std::string() : sources->at(0);
-  if (!sources_dir->empty()) {
+  if (!pull && !sources_dir->empty()) {
     path::EnsureEndsWithPathSeparator(sources_dir);
   }
 
@@ -390,22 +392,80 @@ bool CheckOptionResult(OptionResult result, const std::string& name,
   return true;
 }
 
-// Removes the user/host part of |destination| and puts it into |user_host|,
-// e.g. if |destination| is initially "user@foo.com:~/file", it is "~/file"
-// afterward and |user_host| is |user@foo.com|. Does not touch Windows drives,
+// Removes the user/host part of |path| and puts it into |user_host|,
+// e.g. if |path| is initially "user@foo.com:~/file", it is "~/file"
+// afterward and |user_host| is "user@foo.com". Does not touch Windows drives,
 // e.g. C:\foo.
-void PopUserHost(std::string* destination, std::string* user_host) {
+void PopUserHost(std::string* path, std::string* user_host) {
   user_host->clear();
 
   // Don't mistake the C part of C:\foo or \\share\C:\foo as user/host.
-  if (!path::GetDrivePrefix(*destination).empty()) return;
+  if (!path::GetDrivePrefix(*path).empty()) return;
 
   std::vector<std::string> parts =
-      absl::StrSplit(*destination, absl::MaxSplits(':', 1));
+      absl::StrSplit(*path, absl::MaxSplits(':', 1));
   if (parts.size() < 2) return;
 
   *user_host = parts[0];
-  *destination = parts[1];
+  *path = parts[1];
+}
+
+// Parses remote [user@]host: prefixes on destination (push) or sources (pull).
+bool ParseRemoteHost(std::vector<std::string>* sources,
+                     std::string* destination, std::string* user_host,
+                     bool* pull) {
+  user_host->clear();
+  *pull = false;
+
+  std::string dest_user_host;
+  PopUserHost(destination, &dest_user_host);
+
+  bool saw_local_source = false;
+  std::string source_user_host;
+  for (std::string& source : *sources) {
+    // Support rsync shorthand ":path" for additional sources on the same host.
+    if (*pull && !source.empty() && source[0] == ':') {
+      source = source.substr(1);
+      if (source.empty()) {
+        PrintError("Missing remote source path");
+        return false;
+      }
+      continue;
+    }
+
+    std::string curr_user_host;
+    PopUserHost(&source, &curr_user_host);
+    if (!curr_user_host.empty()) {
+      if (!dest_user_host.empty()) {
+        PrintError("Source and destination cannot both be remote");
+        return false;
+      }
+      if (saw_local_source) {
+        PrintError("Cannot mix local and remote sources");
+        return false;
+      }
+      if (!source_user_host.empty() && curr_user_host != source_user_host) {
+        PrintError("All remote sources must use the same host ('%s' vs '%s')",
+                   source_user_host, curr_user_host);
+        return false;
+      }
+      if (source.empty()) {
+        PrintError("Missing remote source path");
+        return false;
+      }
+      source_user_host = std::move(curr_user_host);
+      *pull = true;
+    } else {
+      if (*pull) {
+        PrintError("Cannot mix local and remote sources");
+        return false;
+      }
+      saw_local_source = true;
+    }
+  }
+
+  *user_host = *pull ? std::move(source_user_host) : std::move(dest_user_host);
+  return true;
 }
 
 }  // namespace
@@ -478,15 +538,19 @@ bool Parse(int argc, const char* const* argv, Parameters* parameters) {
     parameters->destination = argv[index];
   }
 
-  // Load files-from file (can't do it when --files-from is handled since not
-  // all sources might have been read at that point.
-  if (!parameters->files_from.empty() &&
-      !LoadFilesFrom(parameters->files_from, &parameters->sources,
-                     &parameters->options.sources_dir)) {
+  if (!help && !ParseRemoteHost(&parameters->sources, &parameters->destination,
+                                &parameters->user_host,
+                                &parameters->options.pull)) {
     return false;
   }
 
-  PopUserHost(&parameters->destination, &parameters->user_host);
+  // Load files-from file (can't do it when --files-from is handled since not
+  // all sources might have been read at that point).
+  if (!parameters->files_from.empty() &&
+      !LoadFilesFrom(parameters->files_from, parameters->options.pull,
+                     &parameters->sources, &parameters->options.sources_dir)) {
+    return false;
+  }
 
   // Backwards compabitility after switching to sftp. Convert scp to sftp
   // command Note that this flag is hidden from the help.

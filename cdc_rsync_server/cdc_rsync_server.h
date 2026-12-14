@@ -23,6 +23,7 @@
 
 #include "absl/status/status.h"
 #include "cdc_rsync/base/message_pump.h"
+#include "cdc_rsync/client_file_info.h"
 #include "cdc_rsync_server/file_diff_generator.h"
 #include "cdc_rsync_server/file_info.h"
 #include "common/gamelet_component.h"
@@ -33,6 +34,7 @@ namespace cdc_ft {
 class MessagePump;
 class ServerSocket;
 class SocketFinalizer;
+class ZstdStream;
 
 class CdcRsyncServer {
  public:
@@ -52,8 +54,28 @@ class CdcRsyncServer {
   int GetVerbosity() const { return verbosity_; }
 
  private:
-  // Runs the rsync procedure.
+  // Runs the rsync procedure (dispatches to push or pull).
   absl::Status Sync();
+
+  // Runs the pull rsync procedure (server acts as sender, client as receiver).
+  absl::Status PullSync();
+
+  // Pull mode: finds all remote source files and sends file infos to client.
+  absl::Status FindAndSendAllSourceFiles();
+
+  // Pull mode: receives missing or changed file indices from the client.
+  absl::Status ReceiveFileIndices(const char* file_type,
+                                  std::vector<uint32_t>* file_indices);
+
+  // Pull mode: sends missing files to the client.
+  absl::Status SendMissingFiles();
+
+  // Pull mode: receives signatures from client, computes diffs and sends them.
+  absl::Status ReceiveSignaturesAndSendDelta();
+
+  // Pull mode: starts/stops outgoing zstd compression stream.
+  absl::Status StartCompressionStream();
+  absl::Status StopCompressionStream();
 
   // Receives options from the client.
   absl::Status HandleSetOptions();
@@ -96,6 +118,7 @@ class CdcRsyncServer {
   std::unique_ptr<SocketFinalizer> socket_finalizer_;
   std::unique_ptr<ServerSocket> socket_;
   std::unique_ptr<MessagePump> message_pump_;
+  std::unique_ptr<ZstdStream> compression_stream_;
 
   std::string destination_;
 
@@ -105,11 +128,15 @@ class CdcRsyncServer {
   int verbosity_ = 0;
   bool whole_file_ = false;
   bool compress_ = false;
+  int compress_level_ = 6;
   bool checksum_ = false;
   bool relative_ = false;
   bool dry_run_ = false;
   bool existing_ = false;
+  bool pull_ = false;
   std::string copy_dest_;
+  std::vector<std::string> sources_;
+  std::string sources_dir_;
 
   PathFilter path_filter_;
 
@@ -118,6 +145,11 @@ class CdcRsyncServer {
   std::vector<FileInfo> server_files_;
   std::vector<DirInfo> server_dirs_;
   file_diff::Result diff_;
+
+  // Pull mode state.
+  std::vector<ClientFileInfo> pull_files_;
+  std::vector<uint32_t> missing_file_indices_;
+  std::vector<uint32_t> changed_file_indices_;
 };
 
 }  // namespace cdc_ft

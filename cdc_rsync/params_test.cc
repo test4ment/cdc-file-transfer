@@ -268,6 +268,87 @@ TEST_F(ParamsTest, ParseRemoteWindowsDestination) {
       Parse(static_cast<int>(std::size(argv3)) - 1, argv3, &parameters_));
   EXPECT_EQ(parameters_.user_host, "user@192.168.1.5");
   EXPECT_EQ(parameters_.destination, "%USERPROFILE%\\dest");
+  EXPECT_FALSE(parameters_.options.pull);
+}
+
+TEST_F(ParamsTest, ParsePullSingleRemoteSource) {
+  const char* argv[] = {"cdc_rsync.exe", "user@winhost:C:\\remote\\src\\*",
+                        "C:\\local\\dst", NULL};
+  EXPECT_TRUE(Parse(static_cast<int>(std::size(argv)) - 1, argv, &parameters_));
+  EXPECT_TRUE(parameters_.options.pull);
+  EXPECT_EQ(parameters_.user_host, "user@winhost");
+  ASSERT_EQ(parameters_.sources.size(), 1);
+  EXPECT_EQ(parameters_.sources[0], "C:\\remote\\src\\*");
+  EXPECT_EQ(parameters_.destination, "C:\\local\\dst");
+  ExpectNoError();
+}
+
+TEST_F(ParamsTest, ParsePullMultipleRemoteSources) {
+  const char* argv[] = {"cdc_rsync.exe", "user@winhost:C:\\a.txt",
+                        "user@winhost:C:\\b.txt", ":C:\\c.txt",
+                        "C:\\local\\dst", NULL};
+  EXPECT_TRUE(Parse(static_cast<int>(std::size(argv)) - 1, argv, &parameters_));
+  EXPECT_TRUE(parameters_.options.pull);
+  EXPECT_EQ(parameters_.user_host, "user@winhost");
+  ASSERT_EQ(parameters_.sources.size(), 3);
+  EXPECT_EQ(parameters_.sources[0], "C:\\a.txt");
+  EXPECT_EQ(parameters_.sources[1], "C:\\b.txt");
+  EXPECT_EQ(parameters_.sources[2], "C:\\c.txt");
+  EXPECT_EQ(parameters_.destination, "C:\\local\\dst");
+  ExpectNoError();
+}
+
+TEST_F(ParamsTest, ParsePullWithFilesFrom) {
+  const char* argv[] = {"cdc_rsync.exe", "--files-from", sources_file_.c_str(),
+                        "user@winhost:C:\\remote\\base", "C:\\local\\dst",
+                        NULL};
+  EXPECT_TRUE(Parse(static_cast<int>(std::size(argv)) - 1, argv, &parameters_));
+  EXPECT_TRUE(parameters_.options.pull);
+  EXPECT_TRUE(parameters_.options.relative);
+  EXPECT_EQ(parameters_.user_host, "user@winhost");
+  EXPECT_EQ(parameters_.options.sources_dir, "C:\\remote\\base");
+  EXPECT_EQ(parameters_.destination, "C:\\local\\dst");
+  ASSERT_EQ(parameters_.sources.size(), 3);
+  EXPECT_EQ(parameters_.sources[0], "file1");
+  ExpectNoError();
+}
+
+TEST_F(ParamsTest, ParsePullRejectsBothRemote) {
+  const char* argv[] = {"cdc_rsync.exe", "user@h1:C:\\src", "user@h2:C:\\dst",
+                        NULL};
+  EXPECT_FALSE(
+      Parse(static_cast<int>(std::size(argv)) - 1, argv, &parameters_));
+  ExpectError("Source and destination cannot both be remote");
+}
+
+TEST_F(ParamsTest, ParsePullRejectsMixedSources) {
+  const char* argv[] = {"cdc_rsync.exe", "user@h1:C:\\src1", "C:\\local_src2",
+                        "C:\\dst", NULL};
+  EXPECT_FALSE(
+      Parse(static_cast<int>(std::size(argv)) - 1, argv, &parameters_));
+  ExpectError("Cannot mix local and remote sources");
+
+  ClearErrors();
+  const char* argv2[] = {"cdc_rsync.exe", "C:\\local_src1", "user@h1:C:\\src2",
+                         "C:\\dst", NULL};
+  EXPECT_FALSE(
+      Parse(static_cast<int>(std::size(argv2)) - 1, argv2, &parameters_));
+  ExpectError("Cannot mix local and remote sources");
+}
+
+TEST_F(ParamsTest, ParsePullRejectsMismatchedHosts) {
+  const char* argv[] = {"cdc_rsync.exe", "user@h1:C:\\src1", "user@h2:C:\\src2",
+                        "C:\\dst", NULL};
+  EXPECT_FALSE(
+      Parse(static_cast<int>(std::size(argv)) - 1, argv, &parameters_));
+  ExpectError("All remote sources must use the same host");
+}
+
+TEST_F(ParamsTest, ParsePullRejectsEmptyRemoteSourcePath) {
+  const char* argv[] = {"cdc_rsync.exe", "user@h1:", "C:\\dst", NULL};
+  EXPECT_FALSE(
+      Parse(static_cast<int>(std::size(argv)) - 1, argv, &parameters_));
+  ExpectError("Missing remote source path");
 }
 
 TEST_F(ParamsTest, ParseWithoutParametersFailsOnMissingSourceAndDestination) {

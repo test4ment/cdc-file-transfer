@@ -6,6 +6,11 @@ Defined Chunking (CDC), in particular
 [FastCDC](https://www.usenix.org/conference/atc16/technical-sessions/presentation/xia),
 to split up files into chunks.
 
+## Fork
+
+The first and only reason for this fork is to implement remote windows file transfer.
+Also, built version in lies in releases.
+
 ## History
 
 At Stadia, game developers had access to Linux cloud instances to run games.
@@ -339,6 +344,11 @@ The tool also supports remote Windows-to-Windows syncs (requires OpenSSH Server
 on the remote Windows device and `cdc_rsync_server.exe` next to `cdc_rsync.exe`):
 ```
 cdc_rsync C:\path\to\assets\* user@windows.device.com:C:\path\to\destination -vr
+```
+You can also pull (download) files from a remote Windows or Linux device:
+```
+cdc_rsync user@windows.device.com:C:\path\to\assets\* C:\path\to\destination -vr
+cdc_rsync user@linux.device.com:~/assets/* C:\path\to\destination -vr
 ```
 And local syncs:
 ```

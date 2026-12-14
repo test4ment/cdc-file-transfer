@@ -14,9 +14,14 @@
 
 #include "cdc_rsync_server/cdc_rsync_server.h"
 
+#include <thread>
+
 #include "absl/strings/str_format.h"
 #include "cdc_rsync/base/cdc_interface.h"
+#include "cdc_rsync/file_finder_and_sender.h"
+#include "cdc_rsync/parallel_file_opener.h"
 #include "cdc_rsync/protos/messages.pb.h"
+#include "cdc_rsync/zstd_stream.h"
 #include "cdc_rsync_server/file_deleter_and_sender.h"
 #include "cdc_rsync_server/file_finder.h"
 #include "cdc_rsync_server/unzstd_stream.h"
@@ -266,6 +271,33 @@ PathFilter::Rule::Type ToInternalType(
   return PathFilter::Rule::Type::kInclude;
 }
 
+class NoopCdcProgress : public ReportCdcProgress {
+ public:
+  void ReportSyncProgress(size_t /*num_client_bytes_processed*/,
+                          size_t /*num_server_bytes_processed*/) override {}
+};
+
+// Expands path variables in a pull source pattern without letting Linux
+// wordexp() fail on wildcards like "*.txt".
+absl::Status ExpandPullSourcePath(std::string* source) {
+  path::FixPathSeparators(source);
+#if PLATFORM_WINDOWS
+  return path::ExpandPathVariables(source);
+#else
+  std::string base = path::BaseName(*source);
+  if (base.find('*') != std::string::npos ||
+      base.find('?') != std::string::npos) {
+    std::string dir = path::DirName(*source);
+    if (!dir.empty()) {
+      RETURN_IF_ERROR(path::ExpandPathVariables(&dir));
+      *source = path::Join(dir, base);
+    }
+    return absl::OkStatus();
+  }
+  return path::ExpandPathVariables(source);
+#endif
+}
+
 }  // namespace
 
 CdcRsyncServer::CdcRsyncServer() = default;
@@ -327,10 +359,15 @@ absl::Status CdcRsyncServer::Run() {
 }
 
 absl::Status CdcRsyncServer::Sync() {
-  // First, the client sends us options, e.g. the |destination_| directory.
+  // First, the client sends us options, e.g. the |destination_| directory or
+  // pull sources.
   absl::Status status = HandleSetOptions();
   if (!status.ok()) {
     return WrapStatus(status, "Failed to receive options");
+  }
+
+  if (pull_) {
+    return PullSync();
   }
 
   // Find all files in the |destination_| and |copy_dest_| (if set) directories.
@@ -418,30 +455,55 @@ absl::Status CdcRsyncServer::HandleSetOptions() {
   verbosity_ = request.verbosity();
   whole_file_ = request.whole_file();
   compress_ = request.compress();
+  compress_level_ =
+      request.compress_level() != 0 ? request.compress_level() : 6;
   checksum_ = request.checksum();
   relative_ = request.relative();
   dry_run_ = request.dry_run();
   existing_ = request.existing();
+  pull_ = request.pull();
   copy_dest_ = request.copy_dest();
+  sources_dir_ = request.sources_dir();
+  sources_.assign(request.sources().begin(), request.sources().end());
 
-  // Support \ instead of / in destination folders.
-  path::FixPathSeparators(&destination_);
-  path::EnsureEndsWithPathSeparator(&destination_);
-  if (!copy_dest_.empty()) {
-    path::FixPathSeparators(&copy_dest_);
-    path::EnsureEndsWithPathSeparator(&copy_dest_);
-  }
+  if (pull_) {
+    if (!sources_dir_.empty()) {
+      path::FixPathSeparators(&sources_dir_);
+      status = path::ExpandPathVariables(&sources_dir_);
+      if (!status.ok()) {
+        return WrapStatus(status, "Failed to expand sources_dir '%s'",
+                          sources_dir_);
+      }
+      path::EnsureEndsWithPathSeparator(&sources_dir_);
+    } else {
+      for (std::string& source : sources_) {
+        status = ExpandPullSourcePath(&source);
+        if (!status.ok()) {
+          return WrapStatus(status, "Failed to expand source '%s'", source);
+        }
+      }
+    }
+  } else {
+    // Support \ instead of / in destination folders.
+    path::FixPathSeparators(&destination_);
+    path::EnsureEndsWithPathSeparator(&destination_);
+    if (!copy_dest_.empty()) {
+      path::FixPathSeparators(&copy_dest_);
+      path::EnsureEndsWithPathSeparator(&copy_dest_);
+    }
 
-  // Expand e.g. ~ or %USERPROFILE%.
-  status = path::ExpandPathVariables(&destination_);
-  if (!status.ok()) {
-    return WrapStatus(status, "Failed to expand destination '%s'",
-                      destination_);
-  }
-  if (!copy_dest_.empty()) {
-    status = path::ExpandPathVariables(&copy_dest_);
+    // Expand e.g. ~ or %USERPROFILE%.
+    status = path::ExpandPathVariables(&destination_);
     if (!status.ok()) {
-      return WrapStatus(status, "Failed to expand copy_dest '%s'", copy_dest_);
+      return WrapStatus(status, "Failed to expand destination '%s'",
+                        destination_);
+    }
+    if (!copy_dest_.empty()) {
+      status = path::ExpandPathVariables(&copy_dest_);
+      if (!status.ok()) {
+        return WrapStatus(status, "Failed to expand copy_dest '%s'",
+                          copy_dest_);
+      }
     }
   }
 
@@ -892,13 +954,282 @@ absl::Status CdcRsyncServer::HandleShutdown() {
   return absl::OkStatus();
 }
 
+absl::Status CdcRsyncServer::PullSync() {
+  absl::Status status = FindAndSendAllSourceFiles();
+  if (!status.ok()) {
+    return WrapStatus(status, "Failed to find and send all source files");
+  }
+
+  status = ReceiveFileIndices("missing", &missing_file_indices_);
+  if (!status.ok()) {
+    return WrapStatus(status, "Failed to receive missing file indices");
+  }
+
+  if (!dry_run_) {
+    status = SendMissingFiles();
+    if (!status.ok()) {
+      return WrapStatus(status, "Failed to send missing files");
+    }
+  }
+
+  status = ReceiveFileIndices("changed", &changed_file_indices_);
+  if (!status.ok()) {
+    return WrapStatus(status, "Failed to receive changed file indices");
+  }
+
+  if (!dry_run_) {
+    status = ReceiveSignaturesAndSendDelta();
+    if (!status.ok()) {
+      return WrapStatus(status, "Failed to receive signatures and send delta");
+    }
+  }
+
+  status = HandleShutdown();
+  if (!status.ok()) {
+    return WrapStatus(status, "Shutdown failed");
+  }
+
+  return absl::OkStatus();
+}
+
+absl::Status CdcRsyncServer::FindAndSendAllSourceFiles() {
+  LOG_INFO("Finding and sending all remote source files");
+  Stopwatch stopwatch;
+
+  FileFinderAndSender file_finder(&path_filter_, message_pump_.get(),
+                                  /*progress=*/nullptr, sources_dir_,
+                                  recursive_, relative_);
+
+  for (const std::string& source : sources_) {
+    absl::Status status = file_finder.FindAndSendFiles(source);
+    if (!status.ok()) {
+      return status;
+    }
+  }
+
+  RETURN_IF_ERROR(file_finder.Flush(), "Failed to flush file finder");
+  file_finder.ReleaseFiles(&pull_files_);
+
+  LOG_INFO("Found and sent %u source files in %0.3f seconds",
+           pull_files_.size(), stopwatch.ElapsedSeconds());
+  return absl::OkStatus();
+}
+
+absl::Status CdcRsyncServer::ReceiveFileIndices(
+    const char* file_type, std::vector<uint32_t>* file_indices) {
+  LOG_INFO("Receiving indices of %s files", file_type);
+
+  for (;;) {
+    AddFileIndicesResponse response;
+    absl::Status status =
+        message_pump_->ReceiveMessage(PacketType::kAddFileIndices, &response);
+    if (!status.ok()) {
+      return WrapStatus(status, "Failed to receive AddFileIndicesResponse");
+    }
+
+    if (response.client_indices_size() == 0) {
+      break;
+    }
+
+    file_indices->insert(file_indices->end(), response.client_indices().begin(),
+                         response.client_indices().end());
+  }
+
+  for (uint32_t index : *file_indices) {
+    if (index >= pull_files_.size()) {
+      return MakeStatus("Received invalid index %u", index);
+    }
+  }
+
+  LOG_INFO("Received %u indices of %s files", file_indices->size(), file_type);
+  return absl::OkStatus();
+}
+
+absl::Status CdcRsyncServer::SendMissingFiles() {
+  if (missing_file_indices_.empty()) {
+    return absl::OkStatus();
+  }
+
+  LOG_INFO("Sending missing files");
+
+  if (compress_) {
+    RETURN_IF_ERROR(StartCompressionStream(),
+                    "Failed to start compression stream");
+  }
+
+  ParallelFileOpener file_opener(&pull_files_, missing_file_indices_);
+
+  constexpr size_t kBufferSize = 128 * 1024;
+  for (uint32_t server_index = 0; server_index < missing_file_indices_.size();
+       ++server_index) {
+    uint32_t client_index = missing_file_indices_[server_index];
+    const ClientFileInfo& file = pull_files_[client_index];
+
+    LOG_INFO("%s", file.path);
+    SendMissingFileDataRequest request;
+    request.set_server_index(server_index);
+    absl::Status status =
+        message_pump_->SendMessage(PacketType::kSendMissingFileData, request);
+    if (!status.ok()) {
+      return WrapStatus(status, "Failed to send SendMissingFileDataRequest");
+    }
+
+    auto handler = [message_pump = message_pump_.get()](const void* data,
+                                                        size_t size) {
+      return message_pump->SendRawData(data, size);
+    };
+
+    FILE* fp = file_opener.GetNextOpenFile();
+    if (!fp) {
+      return MakeStatus("Failed to open file '%s'", file.path);
+    }
+    status = path::StreamReadFileContents(fp, kBufferSize, handler);
+    fclose(fp);
+    if (!status.ok()) {
+      return WrapStatus(status, "Failed to read file %s", file.path);
+    }
+  }
+
+  if (compress_) {
+    RETURN_IF_ERROR(StopCompressionStream(),
+                    "Failed to stop compression stream");
+  }
+
+  return absl::OkStatus();
+}
+
+absl::Status CdcRsyncServer::ReceiveSignaturesAndSendDelta() {
+  if (changed_file_indices_.empty()) {
+    return absl::OkStatus();
+  }
+
+  LOG_INFO("Receiving signatures and sending deltas of changed files");
+
+  if (compress_) {
+    RETURN_IF_ERROR(StartCompressionStream(),
+                    "Failed to start compression stream");
+  }
+
+  CdcInterface cdc(message_pump_.get());
+  ParallelFileOpener file_opener(&pull_files_, changed_file_indices_);
+  NoopCdcProgress noop_progress;
+
+  for (uint32_t server_index = 0; server_index < changed_file_indices_.size();
+       ++server_index) {
+    uint32_t client_index = changed_file_indices_[server_index];
+    const ClientFileInfo& file = pull_files_[client_index];
+
+    SendSignatureResponse response;
+    absl::Status status =
+        message_pump_->ReceiveMessage(PacketType::kAddSignatures, &response);
+    if (!status.ok()) {
+      return WrapStatus(status, "Failed to receive SendSignatureResponse");
+    }
+
+    if (response.client_index() != client_index) {
+      return MakeStatus("Received invalid index %u. Expected %u.",
+                        response.client_index(), client_index);
+    }
+
+    LOG_INFO("%s", file.path);
+    FILE* fp = file_opener.GetNextOpenFile();
+    if (!fp) {
+      return MakeStatus("Failed to open file '%s'", file.path);
+    }
+
+    status = cdc.ReceiveSignatureAndCreateAndSendDiff(fp, &noop_progress);
+    fclose(fp);
+    if (!status.ok()) {
+      return WrapStatus(status, "Failed to sync file %s", file.path);
+    }
+  }
+
+  if (compress_) {
+    RETURN_IF_ERROR(StopCompressionStream(),
+                    "Failed to stop compression stream");
+  }
+
+  return absl::OkStatus();
+}
+
+absl::Status CdcRsyncServer::StartCompressionStream() {
+  assert(!compression_stream_);
+
+  ToggleCompressionRequest request;
+  absl::Status status =
+      message_pump_->SendMessage(PacketType::kToggleCompression, request);
+  if (!status.ok()) {
+    return WrapStatus(status, "Failed to send ToggleCompressionRequest");
+  }
+
+  message_pump_->FlushOutgoingQueue();
+
+  uint32_t num_threads = std::thread::hardware_concurrency();
+  compression_stream_ = std::make_unique<ZstdStream>(
+      socket_.get(), compress_level_, num_threads);
+
+  message_pump_->RedirectOutput([this](const void* data, size_t size) {
+    LOG_VERBOSE("Compressing packet of size %u", size);
+    return compression_stream_->Write(data, size);
+  });
+
+  return absl::OkStatus();
+}
+
+absl::Status CdcRsyncServer::StopCompressionStream() {
+  assert(compression_stream_);
+
+  message_pump_->FlushOutgoingQueue();
+  message_pump_->RedirectOutput(nullptr);
+
+  RETURN_IF_ERROR(compression_stream_->Finish(),
+                  "Failed to finish compression stream");
+  compression_stream_.reset();
+
+  ToggleCompressionResponse response;
+  absl::Status status =
+      message_pump_->ReceiveMessage(PacketType::kToggleCompression, &response);
+  if (!status.ok()) {
+    return WrapStatus(status, "Failed to receive ToggleCompressionResponse");
+  }
+
+  return absl::OkStatus();
+}
+
 void CdcRsyncServer::Thread_OnPackageReceived(PacketType type) {
-  if (type != PacketType::kToggleCompression) {
+  if (pull_ || type != PacketType::kToggleCompression) {
     return;
   }
 
-  // Turn on decompression.
+  // Turn on decompression (push mode only).
   message_pump_->RedirectInput(std::make_unique<UnzstdStream>(socket_.get()));
+}
+
+class NoopCdcProgress : public ReportCdcProgress {
+ public:
+  void ReportSyncProgress(size_t /*num_client_bytes_processed*/,
+                          size_t /*num_server_bytes_processed*/) override {}
+};
+
+// Expands path variables in a pull source pattern without letting Linux
+// wordexp() fail on wildcards like "*.txt".
+absl::Status ExpandPullSourcePath(std::string* source) {
+  path::FixPathSeparators(source);
+#if PLATFORM_WINDOWS
+  return path::ExpandPathVariables(source);
+#else
+  std::string base = path::BaseName(*source);
+  if (base.find('*') != std::string::npos ||
+      base.find('?') != std::string::npos) {
+    std::string dir = path::DirName(*source);
+    if (!dir.empty()) {
+      RETURN_IF_ERROR(path::ExpandPathVariables(&dir));
+      *source = path::Join(dir, base);
+    }
+    return absl::OkStatus();
+  }
+  return path::ExpandPathVariables(source);
+#endif
 }
 
 }  // namespace cdc_ft

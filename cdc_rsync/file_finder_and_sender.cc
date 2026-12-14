@@ -26,21 +26,31 @@ namespace cdc_ft {
 namespace {
 
 bool EndsWithSpecialDir(const std::string& source) {
-  return source == "." || source == ".." || absl::EndsWith(source, "\\.") ||
-         absl::EndsWith(source, "\\..");
+  const std::string sep(1, path::PathSeparator());
+  return source == "." || source == ".." ||
+         absl::EndsWith(source, sep + ".") ||
+         absl::EndsWith(source, sep + "..");
 }
 
-// Returns C:\ from C:\path\to\file or an empty string if there is no drive.
-std::string GetDrivePrefixWithBackslash(const std::string& source) {
+// Returns C:\ from C:\path\to\file on Windows (or "/" from "/path/to/file" on
+// Linux), or an empty string if there is no drive/root prefix.
+std::string GetDrivePrefixWithSeparator(const std::string& source) {
+#if PLATFORM_WINDOWS
   std::string prefix = path::GetDrivePrefix(source);
-  if (source[prefix.size()] == '\\') {
+  if (source.size() > prefix.size() && source[prefix.size()] == '\\') {
     prefix += "\\";
   }
   return prefix;
+#else
+  if (!source.empty() && source[0] == '/') {
+    return "/";
+  }
+  return std::string();
+#endif
 }
 
-// Basically returns |sources_dir| + |source|, but removes drive letters from
-// |source| if present and |sources_dir| is not empty.
+// Basically returns |sources_dir| + |source|, but removes drive letters / root
+// prefixes from |source| if present and |sources_dir| is not empty.
 std::string GetFullSource(const std::string& source,
                           const std::string& sources_dir) {
   if (sources_dir.empty()) {
@@ -50,7 +60,7 @@ std::string GetFullSource(const std::string& source,
   // Combine |sources_dir_| and |source|, but remove the drive prefix, so
   // that we don't get stuff like "source_dir\C:\path\to\file".
   return path::Join(sources_dir,
-                    source.substr(GetDrivePrefixWithBackslash(source).size()));
+                    source.substr(GetDrivePrefixWithSeparator(source).size()));
 }
 
 std::string GetBaseDir(const std::string& source,
@@ -65,10 +75,12 @@ std::string GetBaseDir(const std::string& source,
     return dir;
   }
 
-  // A "\.\" is a marker for where the relative path should start.
-  // The base dir is the part up to that marker, so that
+  // A "\.\" (or "/./" on Linux) is a marker for where the relative path should
+  // start. The base dir is the part up to that marker, so that
   // path\.\to\file is copied to remote_dir/to/file.
-  size_t pos = source.find("\\.\\");
+  const std::string rel_marker = std::string(1, path::PathSeparator()) + "." +
+                                 std::string(1, path::PathSeparator());
+  size_t pos = source.find(rel_marker);
   if (pos != std::string::npos) {
     return source.substr(0, pos + 3);
   }
@@ -80,9 +92,9 @@ std::string GetBaseDir(const std::string& source,
     return sources_dir;
   }
 
-  // If there is a drive prefix, the base dir is that part, so that
+  // If there is a drive/root prefix, the base dir is that part, so that
   // C:\path\to\file is copied to remote_dir/path/to/file.
-  return GetDrivePrefixWithBackslash(source);
+  return GetDrivePrefixWithSeparator(source);
 }
 
 }  // namespace
@@ -130,7 +142,61 @@ absl::Status FileFinderAndSender::FindAndSendFiles(std::string source) {
                                 modified_time, size, is_directory);
   };
 
+#if PLATFORM_WINDOWS
   absl::Status status = path::SearchFiles(full_source, recursive_, handler);
+#else
+  absl::Status status;
+  if (path::FileExists(full_source)) {
+    path::Stats stats;
+    status = path::GetStats(full_source, &stats);
+    if (status.ok()) {
+      std::string dir = path::DirName(full_source);
+      if (!dir.empty()) path::EnsureEndsWithPathSeparator(&dir);
+      status = handler(dir, path::BaseName(full_source), stats.modified_time,
+                       stats.size, false);
+    }
+  } else if (path::DirExists(full_source)) {
+    if (recursive_) {
+      if (!path::EndsWithPathSeparator(full_source)) {
+        path::Stats stats;
+        status = path::GetStats(full_source, &stats);
+        if (status.ok()) {
+          std::string parent_dir = path::DirName(full_source);
+          if (!parent_dir.empty())
+            path::EnsureEndsWithPathSeparator(&parent_dir);
+          status = handler(parent_dir, path::BaseName(full_source),
+                           stats.modified_time, 0, true);
+        }
+      }
+      if (status.ok()) {
+        status = path::SearchFiles(full_source, recursive_, handler);
+      }
+    }
+  } else {
+    // Handle wildcard patterns like "/path/to/*.txt" or "/path/to/*".
+    std::string pattern = path::BaseName(full_source);
+    if (pattern.find('*') != std::string::npos ||
+        pattern.find('?') != std::string::npos) {
+      std::string search_dir = path::DirName(full_source);
+      if (search_dir.empty()) search_dir = ".";
+      path::EnsureEndsWithPathSeparator(&search_dir);
+      auto filtered_handler = [&](std::string dir, std::string filename,
+                                  int64_t modified_time, uint64_t size,
+                                  bool is_directory) -> absl::Status {
+        if (!is_directory && !internal::IsMatch(pattern, filename)) {
+          return absl::OkStatus();
+        }
+        if (is_directory && dir == search_dir &&
+            !internal::IsMatch(pattern, filename)) {
+          return absl::OkStatus();
+        }
+        return handler(std::move(dir), std::move(filename), modified_time, size,
+                       is_directory);
+      };
+      status = path::SearchFiles(search_dir, recursive_, filtered_handler);
+    }
+  }
+#endif
   if (!status.ok()) {
     return WrapStatus(status,
                       "Failed to gather source files and directories for '%s'",
@@ -184,10 +250,12 @@ absl::Status FileFinderAndSender::HandleFoundFileOrDir(std::string dir,
       !path_filter_->IsMatch(path::Join(relative_dir, filename))) {
     return absl::OkStatus();
   }
-  if (is_directory) {
-    progress_->ReportDirFound();
-  } else {
-    progress_->ReportFileFound();
+  if (progress_) {
+    if (is_directory) {
+      progress_->ReportDirFound();
+    } else {
+      progress_->ReportFileFound();
+    }
   }
 
   if (request_.directory() != relative_dir) {

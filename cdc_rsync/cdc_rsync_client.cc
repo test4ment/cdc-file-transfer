@@ -26,6 +26,9 @@
 #include "cdc_rsync/protos/messages.pb.h"
 #include "cdc_rsync/server_arch.h"
 #include "cdc_rsync/zstd_stream.h"
+#include "cdc_rsync_server/file_diff_generator.h"
+#include "cdc_rsync_server/file_finder.h"
+#include "cdc_rsync_server/unzstd_stream.h"
 #include "common/client_socket.h"
 #include "common/gamelet_component.h"
 #include "common/log.h"
@@ -36,6 +39,7 @@
 #include "common/status.h"
 #include "common/status_macros.h"
 #include "common/stopwatch.h"
+#include "common/threadpool.h"
 #include "common/util.h"
 
 namespace cdc_ft {
@@ -46,6 +50,184 @@ constexpr int kExitCodeCouldNotExecute = 126;
 
 // Bash exit code if binary was not found.
 constexpr int kExitCodeNotFound = 127;
+
+constexpr size_t kNumFinalizerThreads = 8;
+constexpr size_t kMaxQueueSize = 16;
+constexpr char kIntermediatePathSuffix[] = ".__cdc_rsync_temp__";
+
+uint16_t kExecutableBits =
+    path::MODE_IXUSR | path::MODE_IXGRP | path::MODE_IXOTH;
+
+// Background task for pull mode that patches a local file and finalizes it.
+class PullPatchTask : public Task {
+ public:
+  PullPatchTask(const std::string& base_filepath,
+                const std::string& target_filepath, const ChangedFileInfo& file,
+                CdcInterface* cdc, ProgressTracker* progress)
+      : base_filepath_(base_filepath),
+        target_filepath_(target_filepath),
+        file_(file),
+        cdc_(cdc),
+        progress_(progress),
+        need_intermediate_file_(target_filepath_ == base_filepath_),
+        patched_filepath_(target_filepath_ == base_filepath_
+                              ? base_filepath_ + kIntermediatePathSuffix
+                              : target_filepath_) {}
+
+  ~PullPatchTask() override = default;
+
+  PullPatchTask(const PullPatchTask&) = delete;
+  PullPatchTask& operator=(const PullPatchTask&) = delete;
+
+  const ChangedFileInfo& File() const { return file_; }
+  const absl::Status& Status() const { return status_; }
+
+  void ThreadRun(IsCancelledPredicate /*is_cancelled*/) override {
+    switch (state_) {
+      case State::kPatching:
+        Patch();
+        state_ = State::kFinalizing;
+        break;
+      case State::kFinalizing:
+        Finalize();
+        state_ = State::kDone;
+        break;
+      default:
+        assert(!"Invalid state");
+    }
+  }
+
+ private:
+  void Patch() {
+    progress_->StartSync(file_.filepath, file_.client_size, file_.server_size);
+    absl::StatusOr<FILE*> patched_fp = path::OpenFile(patched_filepath_, "wb");
+    if (!patched_fp.ok()) {
+      status_ = patched_fp.status();
+      progress_->Finish();
+      return;
+    }
+    patched_fp_ = *patched_fp;
+    status_ =
+        cdc_->ReceiveDiffAndPatch(base_filepath_, patched_fp_, &is_executable_);
+    if (status_.ok()) {
+      progress_->ReportSyncProgress(file_.client_size, file_.server_size);
+    }
+    progress_->Finish();
+  }
+
+  void Finalize() {
+    if (patched_fp_) {
+      fclose(patched_fp_);
+      patched_fp_ = nullptr;
+    }
+    if (!status_.ok()) {
+      return;
+    }
+
+    uint16_t mode_or_bits = is_executable_ ? kExecutableBits : 0;
+
+    path::Stats stats;
+    status_ = path::GetStats(base_filepath_, &stats);
+    if (!status_.ok()) {
+      status_ =
+          WrapStatus(status_, "GetStats() failed for '%s'", base_filepath_);
+      return;
+    }
+
+    if (need_intermediate_file_) {
+      status_ = path::ReplaceFile(target_filepath_, patched_filepath_);
+      if (!status_.ok()) {
+        status_ = WrapStatus(status_, "ReplaceFile() for '%s' by '%s' failed",
+                             base_filepath_, patched_filepath_);
+        return;
+      }
+    } else {
+      mode_or_bits |= path::Mode::MODE_IWUSR;
+    }
+
+    status_ = path::SetFileTime(target_filepath_, file_.client_modified_time);
+    if (!status_.ok()) {
+      return;
+    }
+
+    status_ = path::ChangeMode(target_filepath_, stats.mode | mode_or_bits);
+    if (!status_.ok()) {
+      status_ =
+          WrapStatus(status_, "ChangeMode() failed for '%s'", base_filepath_);
+      return;
+    }
+  }
+
+  const std::string base_filepath_;
+  const std::string target_filepath_;
+  const ChangedFileInfo file_;
+  CdcInterface* const cdc_;
+  ProgressTracker* const progress_;
+  const bool need_intermediate_file_ = false;
+  const std::string patched_filepath_;
+
+  FILE* patched_fp_ = nullptr;
+  bool is_executable_ = false;
+  absl::Status status_;
+
+  enum class State { kPatching, kFinalizing, kDone };
+  State state_ = State::kPatching;
+};
+
+// Background task for pull mode that closes a copied local file and sets mtime.
+class PullFinalizeCopiedFileTask : public Task {
+ public:
+  PullFinalizeCopiedFileTask(FILE* fp, FileInfo file, std::string filepath,
+                             bool is_executable, absl::Status status)
+      : fp_(fp),
+        file_(std::move(file)),
+        filepath_(std::move(filepath)),
+        is_executable_(is_executable),
+        status_(status) {}
+  ~PullFinalizeCopiedFileTask() override = default;
+
+  PullFinalizeCopiedFileTask(const PullFinalizeCopiedFileTask&) = delete;
+  PullFinalizeCopiedFileTask& operator=(const PullFinalizeCopiedFileTask&) =
+      delete;
+
+  const absl::Status& Status() const { return status_; }
+
+  void ThreadRun(IsCancelledPredicate /*is_cancelled*/) override {
+    assert(fp_);
+    fclose(fp_);
+
+    if (!status_.ok()) {
+      status_ = WrapStatus(status_, "Failed to write file %s", filepath_);
+      return;
+    }
+
+    status_ = path::SetFileTime(filepath_, file_.modified_time);
+    if (!status_.ok()) {
+      status_ =
+          WrapStatus(status_, "Failed to set file mod time for %s", filepath_);
+      return;
+    }
+
+    if (is_executable_) {
+      path::Stats stats;
+      absl::Status mode_status = path::GetStats(filepath_, &stats);
+      if (mode_status.ok()) {
+        mode_status = path::ChangeMode(filepath_, stats.mode | kExecutableBits);
+      }
+      if (!mode_status.ok()) {
+        LOG_WARNING("Failed to set executable bit on '%s': %s", filepath_,
+                    mode_status.ToString());
+      }
+    }
+  }
+
+ private:
+  FILE* const fp_ = nullptr;
+  const FileInfo file_;
+  const std::string filepath_;
+  const bool is_executable_;
+  absl::Status status_;
+};
 
 SetOptionsRequest::FilterRule::Type ToProtoType(PathFilter::Rule::Type type) {
   switch (type) {
@@ -122,11 +304,16 @@ CdcRsyncClient::~CdcRsyncClient() {
 
 absl::Status CdcRsyncClient::Run() {
   // For local syncs, cdc_rsync_server runs on this machine. For remote syncs,
-  // guess the architecture of the device that runs cdc_rsync_server from the
-  // destination path, e.g. "C:\path\to\dest" strongly indicates Windows.
-  ServerArch server_arch = IsRemoteConnection()
-                               ? ServerArch::GuessFromDestination(destination_)
-                               : ServerArch::DetectFromLocalDevice();
+  // guess the architecture of the remote device from the remote path (the
+  // destination in push mode, or the remote source in pull mode).
+  const std::string& remote_path_hint =
+      !options_.pull                ? destination_
+      : !options_.sources_dir.empty() ? options_.sources_dir
+      : !sources_.empty()           ? sources_[0]
+                                    : destination_;
+  ServerArch server_arch =
+      IsRemoteConnection() ? ServerArch::GuessFromDestination(remote_path_hint)
+                           : ServerArch::DetectFromLocalDevice();
 
   // Start the server process.
   absl::Status status = StartServer(server_arch);
@@ -427,6 +614,10 @@ absl::Status CdcRsyncClient::Sync() {
     return WrapStatus(status, "Failed to send options to server");
   }
 
+  if (options_.pull) {
+    return PullSync();
+  }
+
   status = FindAndSendAllSourceFiles();
   if (!status.ok()) {
     return WrapStatus(status, "Failed to find and send all source files");
@@ -531,8 +722,18 @@ absl::Status CdcRsyncClient::SendOptions() {
   request.set_checksum(options_.checksum);
   request.set_dry_run(options_.dry_run);
   request.set_existing(options_.existing);
+  request.set_pull(options_.pull);
   if (!options_.copy_dest.empty()) {
     request.set_copy_dest(options_.copy_dest);
+  }
+  if (options_.pull) {
+    request.set_compress_level(options_.compress_level);
+    if (!options_.sources_dir.empty()) {
+      request.set_sources_dir(options_.sources_dir);
+    }
+    for (const std::string& source : sources_) {
+      request.add_sources(source);
+    }
   }
 
   absl::Status status =
@@ -858,6 +1059,465 @@ absl::Status CdcRsyncClient::StopCompressionStream() {
   }
 
   return absl::OkStatus();
+}
+
+absl::Status CdcRsyncClient::PullSync() {
+  absl::Status status = FindLocalDestinationFiles();
+  if (!status.ok()) {
+    return WrapStatus(status, "Failed to find files in destination");
+  }
+
+  status = ReceiveRemoteSourceFiles();
+  if (!status.ok()) {
+    return WrapStatus(status, "Failed to receive remote source files");
+  }
+
+  status = DiffFilesLocally();
+  if (!status.ok()) {
+    return WrapStatus(status, "Failed to compute file difference");
+  }
+
+  if (options_.delete_) {
+    status = RemoveExtraneousLocalFilesAndDirs();
+    if (!status.ok()) {
+      return WrapStatus(status, "Failed to delete local files and directories");
+    }
+  }
+
+  if (!options_.dry_run) {
+    status = CreateMissingLocalDirs();
+    if (!status.ok()) {
+      return WrapStatus(status, "Failed to create missing directories");
+    }
+  }
+
+  status = SendFileIndices("missing", pull_diff_.missing_files);
+  if (!status.ok()) {
+    return WrapStatus(status, "Failed to send indices of missing files");
+  }
+
+  status = ReceiveMissingFiles();
+  if (!status.ok()) {
+    return WrapStatus(status, "Failed to receive missing files");
+  }
+
+  status = SendFileIndices("changed", pull_diff_.changed_files);
+  if (!status.ok()) {
+    return WrapStatus(status, "Failed to send indices of changed files");
+  }
+
+  status = SendSignaturesAndReceiveDelta();
+  if (!status.ok()) {
+    return WrapStatus(status, "Failed to send signatures and receive delta");
+  }
+
+  ShutdownRequest shutdown_request;
+  status = message_pump_.SendMessage(PacketType::kShutdown, shutdown_request);
+  if (!status.ok()) {
+    return WrapStatus(status, "Failed to send shutdown request");
+  }
+
+  ShutdownResponse response;
+  status = message_pump_.ReceiveMessage(PacketType::kShutdown, &response);
+  if (!status.ok()) {
+    return WrapStatus(status, "Failed to receive shutdown response");
+  }
+
+  return absl::OkStatus();
+}
+
+absl::Status CdcRsyncClient::FindLocalDestinationFiles() {
+  Stopwatch stopwatch;
+
+  local_destination_ = destination_;
+  path::FixPathSeparators(&local_destination_);
+  path::EnsureEndsWithPathSeparator(&local_destination_);
+  RETURN_IF_ERROR(path::ExpandPathVariables(&local_destination_),
+                  "Failed to expand destination '%s'", local_destination_);
+
+  local_copy_dest_ = options_.copy_dest;
+  if (!local_copy_dest_.empty()) {
+    path::FixPathSeparators(&local_copy_dest_);
+    path::EnsureEndsWithPathSeparator(&local_copy_dest_);
+    RETURN_IF_ERROR(path::ExpandPathVariables(&local_copy_dest_),
+                    "Failed to expand copy_dest '%s'", local_copy_dest_);
+  }
+
+  for (const PathFilter::Rule& rule : options_.filter.GetRules()) {
+    std::string fixed_pattern = rule.pattern;
+    path::FixPathSeparators(&fixed_pattern);
+    local_path_filter_.AddRule(rule.type, std::move(fixed_pattern));
+  }
+
+  FileFinder finder;
+  LOG_INFO("Finding all files in local destination folder '%s'",
+           local_destination_);
+  RETURN_IF_ERROR(finder.AddFiles(local_destination_, options_.recursive,
+                                  &local_path_filter_),
+                  "Failed to search '%s'", local_destination_);
+
+  if (!local_copy_dest_.empty()) {
+    LOG_INFO("Finding all files in local copy-dest folder '%s'",
+             local_copy_dest_);
+    RETURN_IF_ERROR(finder.AddFiles(local_copy_dest_, options_.recursive,
+                                    &local_path_filter_),
+                    "Failed to search '%s'", local_copy_dest_);
+  }
+
+  finder.ReleaseFiles(&local_files_, &local_dirs_);
+  LOG_INFO("Found %u local destination files in %0.3f seconds",
+           local_files_.size(), stopwatch.ElapsedSeconds());
+  return absl::OkStatus();
+}
+
+absl::Status CdcRsyncClient::ReceiveRemoteSourceFiles() {
+  LOG_INFO("Receiving remote source files");
+  progress_.StartFindFiles();
+
+  for (;;) {
+    AddFilesRequest request;
+    absl::Status status =
+        message_pump_.ReceiveMessage(PacketType::kAddFiles, &request);
+    if (!status.ok()) {
+      return WrapStatus(status, "Failed to receive AddFilesRequest");
+    }
+
+    if (request.files_size() == 0 && request.dirs_size() == 0) {
+      break;
+    }
+
+    std::string current_directory = request.directory();
+    path::FixPathSeparators(&current_directory);
+
+    for (const AddFilesRequest::File& file : request.files()) {
+      uint32_t remote_index = static_cast<uint32_t>(remote_files_.size());
+      remote_files_.emplace_back(path::Join(current_directory, file.filename()),
+                                 file.modified_time(), file.size(),
+                                 remote_index, nullptr);
+      progress_.ReportFileFound();
+    }
+    for (const std::string& dir : request.dirs()) {
+      uint32_t remote_index = static_cast<uint32_t>(remote_dirs_.size());
+      remote_dirs_.emplace_back(path::Join(current_directory, dir),
+                                remote_index, nullptr);
+      progress_.ReportDirFound();
+    }
+  }
+
+  progress_.Finish();
+  return absl::OkStatus();
+}
+
+absl::Status CdcRsyncClient::DiffFilesLocally() {
+  LOG_INFO("Diffing remote and local files");
+  const bool double_check_missing = options_.relative && !options_.recursive;
+  pull_diff_ = file_diff::Generate(
+      std::move(remote_files_), std::move(local_files_),
+      std::move(remote_dirs_), std::move(local_dirs_), local_destination_,
+      local_copy_dest_, double_check_missing);
+
+  SendFileStatsResponse response = file_diff::AdjustToFlagsAndGetStats(
+      options_.existing, options_.checksum, options_.whole_file, &pull_diff_);
+
+  progress_.ReportFileStats(
+      response.num_missing_files(), response.num_extraneous_files(),
+      response.num_matching_files(), response.num_changed_files(),
+      response.total_missing_bytes(), response.total_changed_client_bytes(),
+      response.total_changed_server_bytes(), response.num_missing_dirs(),
+      response.num_extraneous_dirs(), response.num_matching_dirs(),
+      options_.whole_file, options_.checksum, options_.delete_);
+  return absl::OkStatus();
+}
+
+absl::Status CdcRsyncClient::RemoveExtraneousLocalFilesAndDirs() {
+  progress_.StartDeleteFiles();
+
+  for (const FileInfo& file : pull_diff_.extraneous_files) {
+    std::string filepath = path::Join(local_destination_, file.filepath);
+    if (!options_.dry_run) {
+      LOG_INFO("Removing %s", filepath.c_str());
+      RETURN_IF_ERROR(path::RemoveFile(filepath), "Failed to remove '%s'",
+                      filepath);
+    }
+    progress_.ReportFileDeleted(file.filepath);
+  }
+
+  std::sort(pull_diff_.extraneous_dirs.begin(),
+            pull_diff_.extraneous_dirs.end(),
+            [](const DirInfo& dir1, const DirInfo& dir2) {
+              return dir1.filepath > dir2.filepath;
+            });
+  for (const DirInfo& dir : pull_diff_.extraneous_dirs) {
+    std::string dirpath = path::Join(local_destination_, dir.filepath);
+    if (!options_.dry_run) {
+      LOG_INFO("Removing %s", dirpath.c_str());
+      RETURN_IF_ERROR(path::RemoveFile(dirpath), "Failed to remove '%s'",
+                      dirpath);
+    }
+    progress_.ReportDirDeleted(dir.filepath);
+  }
+
+  progress_.Finish();
+  return absl::OkStatus();
+}
+
+absl::Status CdcRsyncClient::CreateMissingLocalDirs() {
+  for (const DirInfo& dir : pull_diff_.missing_dirs) {
+    std::string dirpath = path::Join(local_destination_, dir.filepath);
+    if (path::Exists(dirpath)) {
+      RETURN_IF_ERROR(
+          path::RemoveFile(dirpath),
+          "Failed to remove file '%s' before creating folder '%s'", dirpath,
+          dirpath);
+    }
+    RETURN_IF_ERROR(path::CreateDirRec(dirpath),
+                    "Failed to create directory '%s'", dirpath);
+  }
+  return absl::OkStatus();
+}
+
+template <typename T>
+absl::Status CdcRsyncClient::SendFileIndices(const char* file_type,
+                                             const std::vector<T>& files) {
+  LOG_INFO("Sending indices of %s files to server", file_type);
+  constexpr char error_fmt[] = "Failed to send indices of %s files.";
+
+  AddFileIndicesResponse response;
+  absl::Status status;
+  for (const T& file : files) {
+    response.add_client_indices(file.client_index);
+
+    constexpr int kMaxBatchSize = 4000;
+    if (response.client_indices_size() >= kMaxBatchSize) {
+      status = message_pump_.SendMessage(PacketType::kAddFileIndices, response);
+      response.clear_client_indices();
+    }
+
+    if (!status.ok()) {
+      return WrapStatus(status, error_fmt, file_type);
+    }
+  }
+
+  if (response.client_indices_size() > 0) {
+    status = message_pump_.SendMessage(PacketType::kAddFileIndices, response);
+    if (!status.ok()) {
+      return WrapStatus(status, error_fmt, file_type);
+    }
+    response.clear_client_indices();
+  }
+
+  status = message_pump_.SendMessage(PacketType::kAddFileIndices, response);
+  if (!status.ok()) {
+    return WrapStatus(status, error_fmt, file_type);
+  }
+
+  return absl::OkStatus();
+}
+
+absl::Status CdcRsyncClient::ReceiveMissingFiles() {
+  if (pull_diff_.missing_files.empty()) {
+    return absl::OkStatus();
+  }
+
+  LOG_INFO("Receiving missing files");
+
+  if (options_.dry_run) {
+    for (const FileInfo& file : pull_diff_.missing_files) {
+      progress_.StartCopy(file.filepath, file.size);
+      progress_.Finish();
+    }
+    return absl::OkStatus();
+  }
+
+  if (options_.compress) {
+    ToggleCompressionRequest request;
+    RETURN_IF_ERROR(
+        message_pump_.ReceiveMessage(PacketType::kToggleCompression, &request),
+        "Failed to receive ToggleCompressionRequest");
+  }
+
+  Threadpool finalize_pool(kNumFinalizerThreads);
+
+  for (uint32_t server_index = 0; server_index < pull_diff_.missing_files.size();
+       ++server_index) {
+    const FileInfo& file = pull_diff_.missing_files[server_index];
+    std::string filepath = path::Join(local_destination_, file.filepath);
+    LOG_INFO("%s", filepath.c_str());
+
+    progress_.StartCopy(file.filepath, file.size);
+
+    SendMissingFileDataRequest request;
+    RETURN_IF_ERROR(message_pump_.ReceiveMessage(
+                        PacketType::kSendMissingFileData, &request),
+                    "Failed to receive SendMissingFileDataRequest");
+
+    if (request.server_index() != server_index) {
+      return MakeStatus("Received wrong server index %u. Expected %u.",
+                        request.server_index(), server_index);
+    }
+
+    if (path::DirExists(filepath)) {
+      RETURN_IF_ERROR(path::RemoveFile(filepath),
+                      "Failed to remove folder '%s' before creating file '%s'",
+                      filepath, filepath);
+    }
+
+    std::string dir = path::DirName(filepath);
+    RETURN_IF_ERROR(path::CreateDirRec(dir),
+                    "Failed to create directory '%s'", dir);
+
+    Buffer buffer;
+    bool is_executable = false;
+    bool first_chunk = true;
+    ProgressTracker* progress = &progress_;
+    auto handler = [message_pump = &message_pump_, &buffer, &is_executable,
+                    &first_chunk, progress](const void** data, size_t* size) {
+      absl::Status status = message_pump->ReceiveRawData(&buffer);
+      if (!status.ok()) {
+        return status;
+      }
+
+      *data = buffer.size() > 0 ? buffer.data() : nullptr;
+      *size = buffer.size();
+      if (buffer.size() > 0) {
+        progress->ReportCopyProgress(buffer.size());
+      }
+
+      if (first_chunk && buffer.size() > 0) {
+        first_chunk = false;
+        is_executable = Util::IsExecutable(buffer.data(), buffer.size());
+      }
+
+      return absl::OkStatus();
+    };
+
+    absl::StatusOr<FILE*> fp = path::OpenFile(filepath, "wb");
+    if (!fp.ok()) {
+      return fp.status();
+    }
+
+    absl::Status write_status = path::StreamWriteFileContents(*fp, handler);
+    finalize_pool.QueueTask(std::make_unique<PullFinalizeCopiedFileTask>(
+        *fp, file, filepath, is_executable, write_status));
+    finalize_pool.WaitForQueuedTasksAtMost(kMaxQueueSize);
+
+    if (server_index + 1 == pull_diff_.missing_files.size()) {
+      finalize_pool.Wait();
+    }
+
+    for (std::unique_ptr<Task> task = finalize_pool.TryGetCompletedTask();
+         task != nullptr; task = finalize_pool.TryGetCompletedTask()) {
+      const auto* finalize_task =
+          static_cast<PullFinalizeCopiedFileTask*>(task.get());
+      if (!finalize_task->Status().ok()) {
+        finalize_pool.Wait();
+        return finalize_task->Status();
+      }
+    }
+
+    progress_.Finish();
+  }
+
+  if (options_.compress) {
+    ToggleCompressionResponse response;
+    RETURN_IF_ERROR(
+        message_pump_.SendMessage(PacketType::kToggleCompression, response),
+        "Failed to send ToggleCompressionResponse");
+  }
+
+  return absl::OkStatus();
+}
+
+absl::Status CdcRsyncClient::SendSignaturesAndReceiveDelta() {
+  if (pull_diff_.changed_files.empty()) {
+    return absl::OkStatus();
+  }
+
+  if (options_.dry_run) {
+    for (const ChangedFileInfo& file : pull_diff_.changed_files) {
+      progress_.StartSync(file.filepath, file.client_size, file.server_size);
+      progress_.ReportSyncProgress(file.client_size, file.server_size);
+      progress_.Finish();
+    }
+    return absl::OkStatus();
+  }
+
+  LOG_INFO("Sending signatures and receiving deltas of changed files");
+
+  if (options_.compress) {
+    ToggleCompressionRequest request;
+    RETURN_IF_ERROR(
+        message_pump_.ReceiveMessage(PacketType::kToggleCompression, &request),
+        "Failed to receive ToggleCompressionRequest");
+  }
+
+  CdcInterface cdc(&message_pump_);
+
+  Threadpool patch_pool(1);
+  Threadpool finalize_pool(kNumFinalizerThreads);
+
+  patch_pool.SetTaskCompletedCallback(
+      [&finalize_pool](std::unique_ptr<Task> task) {
+        finalize_pool.QueueTask(std::move(task));
+        finalize_pool.WaitForQueuedTasksAtMost(kMaxQueueSize);
+      });
+
+  for (uint32_t server_index = 0; server_index < pull_diff_.changed_files.size();
+       ++server_index) {
+    const ChangedFileInfo& file = pull_diff_.changed_files[server_index];
+    std::string base_filepath = path::Join(
+        file.base_dir ? file.base_dir : local_destination_, file.filepath);
+    std::string target_filepath = path::Join(local_destination_, file.filepath);
+    LOG_INFO("%s -> %s", base_filepath, target_filepath);
+
+    SendSignatureResponse response;
+    response.set_client_index(file.client_index);
+    response.set_server_file_size(file.server_size);
+    RETURN_IF_ERROR(
+        message_pump_.SendMessage(PacketType::kAddSignatures, response),
+        "Failed to send SendSignatureResponse");
+
+    RETURN_IF_ERROR(cdc.CreateAndSendSignature(base_filepath));
+
+    patch_pool.QueueTask(std::make_unique<PullPatchTask>(
+        base_filepath, target_filepath, file, &cdc, &progress_));
+
+    if (server_index + 1 == pull_diff_.changed_files.size()) {
+      patch_pool.Wait();
+      finalize_pool.Wait();
+    }
+
+    for (std::unique_ptr<Task> task = finalize_pool.TryGetCompletedTask();
+         task != nullptr; task = finalize_pool.TryGetCompletedTask()) {
+      const auto* patch_task = static_cast<PullPatchTask*>(task.get());
+      const std::string& task_path = patch_task->File().filepath;
+      if (!patch_task->Status().ok()) {
+        finalize_pool.Wait();
+        return WrapStatus(patch_task->Status(), "Failed to patch file '%s'",
+                          task_path);
+      }
+      LOG_INFO("Finished patching file %s", task_path.c_str());
+    }
+  }
+
+  if (options_.compress) {
+    ToggleCompressionResponse response;
+    RETURN_IF_ERROR(
+        message_pump_.SendMessage(PacketType::kToggleCompression, response),
+        "Failed to send ToggleCompressionResponse");
+  }
+
+  LOG_INFO("Successfully synced %u files", pull_diff_.changed_files.size());
+  return absl::OkStatus();
+}
+
+void CdcRsyncClient::Thread_OnPackageReceived(PacketType type) {
+  if (!options_.pull || type != PacketType::kToggleCompression) {
+    return;
+  }
+
+  // Turn on decompression (pull mode only).
+  message_pump_.RedirectInput(std::make_unique<UnzstdStream>(&socket_));
 }
 
 }  // namespace cdc_ft

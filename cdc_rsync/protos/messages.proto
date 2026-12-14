@@ -59,6 +59,10 @@ message SetOptionsRequest {
   bool dry_run = 10;
   bool existing = 11;
   string copy_dest = 12;
+  bool pull = 13;
+  repeated string sources = 14;
+  string sources_dir = 15;
+  int32 compress_level = 16;
 }
 
 // Send file list to server.

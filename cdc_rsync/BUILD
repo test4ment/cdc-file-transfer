@@ -22,7 +22,6 @@ cc_library(
     name = "file_finder_and_sender",
     srcs = ["file_finder_and_sender.cc"],
     hdrs = ["file_finder_and_sender.h"],
-    target_compatible_with = ["@platforms//os:windows"],
     deps = [
         ":client_file_info",
         "//cdc_rsync/base:message_pump",
@@ -65,6 +64,10 @@ cc_library(
         "//cdc_rsync/base:message_pump",
         "//cdc_rsync/base:server_exit_code",
         "//cdc_rsync/protos:messages_cc_proto",
+        "//cdc_rsync_server:file_diff_generator",
+        "//cdc_rsync_server:file_finder",
+        "//cdc_rsync_server:file_info",
+        "//cdc_rsync_server:unzstd_stream",
         "//common:client_socket",
         "//common:gamelet_component",
         "//common:log",

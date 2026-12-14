@@ -24,6 +24,8 @@
 #include "absl/status/statusor.h"
 #include "cdc_rsync/base/message_pump.h"
 #include "cdc_rsync/progress_tracker.h"
+#include "cdc_rsync_server/file_diff_generator.h"
+#include "cdc_rsync_server/file_info.h"
 #include "common/client_socket.h"
 #include "common/path_filter.h"
 #include "common/process.h"
@@ -49,6 +51,7 @@ class CdcRsyncClient {
     bool dry_run = false;
     bool existing = false;
     bool json = false;
+    bool pull = false;
     std::string copy_dest;
     int compress_level = 6;
     int connection_timeout_sec = 10;
@@ -91,8 +94,41 @@ class CdcRsyncClient {
   // Shared handler for stdout/stderr data emitted by the server.
   absl::Status HandleServerStream(const char* data, bool is_stderr);
 
-  // Runs the rsync procedure.
+  // Runs the rsync procedure (push or pull).
   absl::Status Sync();
+
+  // Runs the pull rsync procedure (remote sources -> local destination).
+  absl::Status PullSync();
+
+  // Pull mode: finds all existing files in local destination (and copy_dest).
+  absl::Status FindLocalDestinationFiles();
+
+  // Pull mode: receives remote source file list from the server.
+  absl::Status ReceiveRemoteSourceFiles();
+
+  // Pull mode: diffs remote source files against local destination files.
+  absl::Status DiffFilesLocally();
+
+  // Pull mode: deletes extraneous local files and directories.
+  absl::Status RemoveExtraneousLocalFilesAndDirs();
+
+  // Pull mode: creates missing local directories.
+  absl::Status CreateMissingLocalDirs();
+
+  // Pull mode: sends missing or changed file indices to the server.
+  template <typename T>
+  absl::Status SendFileIndices(const char* file_type,
+                               const std::vector<T>& files);
+
+  // Pull mode: receives missing files from the server and writes them locally.
+  absl::Status ReceiveMissingFiles();
+
+  // Pull mode: sends local signatures to the server and applies received diffs.
+  absl::Status SendSignaturesAndReceiveDelta();
+
+  // Called on |message_pump_|'s receiver thread whenever a packet is received.
+  // Used in pull mode to toggle decompression.
+  void Thread_OnPackageReceived(PacketType type);
 
   // Copies all gamelet components to the gamelet.
   absl::Status DeployServer(const ServerArch& arch);
@@ -137,7 +173,8 @@ class CdcRsyncClient {
   std::unique_ptr<RemoteUtil> remote_util_;
   std::unique_ptr<SocketFinalizer> socket_finalizer_;
   ClientSocket socket_;
-  MessagePump message_pump_{&socket_, MessagePump::PacketReceivedDelegate()};
+  MessagePump message_pump_{
+      &socket_, [this](PacketType type) { Thread_OnPackageReceived(type); }};
   ConsoleProgressPrinter printer_;
   ProgressTracker progress_;
   std::unique_ptr<ZstdStream> compression_stream_;
@@ -162,6 +199,16 @@ class CdcRsyncClient {
 
   // Indices (into files_) of files that exist, but are different on the server.
   std::vector<uint32_t> changed_file_indices_;
+
+  // Pull mode state.
+  std::string local_destination_;
+  std::string local_copy_dest_;
+  PathFilter local_path_filter_;
+  std::vector<FileInfo> remote_files_;
+  std::vector<DirInfo> remote_dirs_;
+  std::vector<FileInfo> local_files_;
+  std::vector<DirInfo> local_dirs_;
+  file_diff::Result pull_diff_;
 };
 
 }  // namespace cdc_ft

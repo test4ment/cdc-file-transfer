@@ -11,6 +11,14 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+# Always build static libraries so cdc_rsync.exe and cdc_rsync_server.exe have
+# no extra third-party DLL dependencies (e.g. abseil_dll.dll).
+set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+set(JSONCPP_WITH_TESTS OFF CACHE BOOL "" FORCE)
+set(JSONCPP_WITH_POST_BUILD_UNITTEST OFF CACHE BOOL "" FORCE)
+set(BUILD_STATIC_LIBS ON CACHE BOOL "" FORCE)
+set(BUILD_OBJECT_LIBS OFF CACHE BOOL "" FORCE)
+
 # Put all built executables in a single directory so cdc_rsync.exe finds
 # cdc_rsync_server.exe next to it.
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
@@ -250,17 +258,25 @@ if(WIN32)
 endif()
 
 # ------------------------------------------------------------------------------
-# cdc_rsync base library
+# cdc_rsync base & shared libraries
 # ------------------------------------------------------------------------------
 
 add_library(cdc_rsync_base STATIC
   cdc_rsync/base/cdc_interface.cc
   cdc_rsync/base/message_pump.cc
+  cdc_rsync/file_finder_and_sender.cc
+  cdc_rsync/parallel_file_opener.cc
+  cdc_rsync/zstd_stream.cc
+  cdc_rsync_server/file_deleter_and_sender.cc
+  cdc_rsync_server/file_diff_generator.cc
+  cdc_rsync_server/file_finder.cc
+  cdc_rsync_server/unzstd_stream.cc
 )
 target_link_libraries(cdc_rsync_base PUBLIC
   cdc_common
   cdc_rsync_messages_proto
   cdc_blake3
+  cdc_zstd
 )
 
 # ------------------------------------------------------------------------------
@@ -269,14 +285,9 @@ target_link_libraries(cdc_rsync_base PUBLIC
 
 add_library(cdc_rsync_server_lib STATIC
   cdc_rsync_server/cdc_rsync_server.cc
-  cdc_rsync_server/file_deleter_and_sender.cc
-  cdc_rsync_server/file_diff_generator.cc
-  cdc_rsync_server/file_finder.cc
-  cdc_rsync_server/unzstd_stream.cc
 )
 target_link_libraries(cdc_rsync_server_lib PUBLIC
   cdc_rsync_base
-  cdc_zstd
 )
 
 add_executable(cdc_rsync_server
@@ -290,16 +301,12 @@ target_link_libraries(cdc_rsync_server PRIVATE cdc_rsync_server_lib)
 
 add_library(cdc_rsync_client_lib STATIC
   cdc_rsync/cdc_rsync_client.cc
-  cdc_rsync/file_finder_and_sender.cc
-  cdc_rsync/parallel_file_opener.cc
   cdc_rsync/params.cc
   cdc_rsync/progress_tracker.cc
   cdc_rsync/server_arch.cc
-  cdc_rsync/zstd_stream.cc
 )
 target_link_libraries(cdc_rsync_client_lib PUBLIC
   cdc_rsync_base
-  cdc_zstd
   cdc_jsoncpp
 )
 

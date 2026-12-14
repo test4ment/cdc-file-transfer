@@ -40,7 +40,7 @@ class FileOpenTask : public Task {
       : index_(index), file_(file) {}
 
   ~FileOpenTask() {
-    if (*fp_) {
+    if (fp_.ok() && *fp_) {
       fclose(*fp_);
       *fp_ = nullptr;
     }
@@ -59,6 +59,9 @@ class FileOpenTask : public Task {
   size_t Index() const { return index_; }
 
   FILE* ReleaseFile() {
+    if (!fp_.ok()) {
+      return nullptr;
+    }
     FILE* fp = *fp_;
     *fp_ = nullptr;
     return fp;

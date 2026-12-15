@@ -62,6 +62,16 @@ Result Generate(std::vector<FileInfo>&& client_files,
                 std::vector<DirInfo>&& server_dirs, const std::string& base_dir,
                 const std::string& copy_dest, bool double_check_missing);
 
+// Checks |client_files| / |client_dirs| for paths that differ only in case
+// (either among source entries or against existing |server_files| /
+// |server_dirs|) and emits LOG_WARNING messages for collisions found.
+// Returns the total number of collisions detected.
+// Called automatically by Generate() on case-insensitive platforms (Windows).
+size_t WarnOnCaseCollisions(const std::vector<FileInfo>& client_files,
+                            const std::vector<FileInfo>& server_files,
+                            const std::vector<DirInfo>& client_dirs,
+                            const std::vector<DirInfo>& server_dirs);
+
 // Adjusts file containers according to sync flags.
 // |existing|, |checksum|, |whole_file| are the sync flags, see command line
 // help. They cause files to be moved between containers.

@@ -63,6 +63,7 @@ cc_library(
         "//cdc_rsync/protos:messages_cc_proto",
         "//common:log",
         "//common:path",
+        "//common:platform",
         "//common:util",
     ],
 )
@@ -73,8 +74,11 @@ cc_test(
     data = ["testdata/root.txt"] + glob(["testdata/file_diff_generator/**"]),
     deps = [
         ":file_diff_generator",
+        "//common:log",
+        "//common:platform",
         "//common:status_test_macros",
         "//common:test_main",
+        "@com_google_absl//absl/strings",
         "@com_google_googletest//:gtest",
     ],
 )

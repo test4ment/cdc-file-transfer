@@ -146,6 +146,7 @@ void ConsoleLog::WriteLogMessage(LogLevel level, const char* file, int line,
     fprintf(stdfile, "%-7s %s\n", GetLogLevelString(level), message);
   }
 #endif
+  fflush(stdfile);
 }
 
 FileLog::FileLog(LogLevel log_level, const char* path) : Log(log_level) {

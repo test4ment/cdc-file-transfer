@@ -14,8 +14,11 @@
 
 #include "cdc_rsync_server/file_diff_generator.h"
 
+#include "absl/strings/match.h"
 #include "cdc_rsync_server/file_info.h"
+#include "common/log.h"
 #include "common/path.h"
+#include "common/platform.h"
 #include "common/status_test_macros.h"
 #include "common/test_main.h"
 #include "gtest/gtest.h"
@@ -614,6 +617,125 @@ TEST_F(FileDiffGeneratorTest, Adjust_ChecksumAndWholeFile) {
                                                 changed_size_client_file_.size +
                                                 matching_client_file_.size);
 }
+
+class CapturingLog : public Log {
+ public:
+  explicit CapturingLog(LogLevel log_level) : Log(log_level) {}
+
+  void WriteLogMessage(LogLevel level, const char* /*file*/, int /*line*/,
+                       const char* /*func*/, const char* message) override {
+    if (level == LogLevel::kWarning) {
+      warnings.emplace_back(message);
+    }
+  }
+
+  std::vector<std::string> warnings;
+};
+
+TEST_F(FileDiffGeneratorTest, WarnOnCaseCollisions_SourceFilesAndDirs) {
+  auto log = std::make_unique<CapturingLog>(LogLevel::kWarning);
+  CapturingLog* log_ptr = log.get();
+  Log::Initialize(std::move(log));
+
+  std::vector<FileInfo> client_files = {
+      FileInfo("Foo.txt", kModTime1, kFileSize1, 0, nullptr),
+      FileInfo("foo.txt", kModTime2, kFileSize2, 1, nullptr),
+      FileInfo("sub/Bar.txt", kModTime1, kFileSize1, 2, nullptr),
+      FileInfo("SUB/bar.txt", kModTime2, kFileSize2, 3, nullptr),
+      FileInfo("unique.txt", kModTime1, kFileSize1, 4, nullptr),
+  };
+  std::vector<DirInfo> client_dirs = {
+      DirInfo("Dir", 0, nullptr),
+      DirInfo("dir", 1, nullptr),
+  };
+
+  size_t count =
+      file_diff::WarnOnCaseCollisions(client_files, {}, client_dirs, {});
+  EXPECT_EQ(count, 3u);
+  ASSERT_EQ(log_ptr->warnings.size(), 3u);
+  EXPECT_TRUE(absl::StrContains(log_ptr->warnings[0], "Foo.txt"));
+  EXPECT_TRUE(absl::StrContains(log_ptr->warnings[0], "foo.txt"));
+  EXPECT_TRUE(absl::StrContains(log_ptr->warnings[1], "sub/Bar.txt"));
+  EXPECT_TRUE(absl::StrContains(log_ptr->warnings[1], "SUB/bar.txt"));
+  EXPECT_TRUE(absl::StrContains(log_ptr->warnings[2], "Dir"));
+  EXPECT_TRUE(absl::StrContains(log_ptr->warnings[2], "dir"));
+
+  Log::Shutdown();
+}
+
+TEST_F(FileDiffGeneratorTest, WarnOnCaseCollisions_SourceVsDestination) {
+  auto log = std::make_unique<CapturingLog>(LogLevel::kWarning);
+  CapturingLog* log_ptr = log.get();
+  Log::Initialize(std::move(log));
+
+  std::vector<FileInfo> client_files = {
+      FileInfo("foo.txt", kModTime1, kFileSize1, 0, nullptr),
+      FileInfo("same.txt", kModTime1, kFileSize1, 1, nullptr),
+  };
+  std::vector<FileInfo> server_files = {
+      FileInfo("Foo.txt", kModTime1, kFileSize1, FileInfo::kInvalidIndex,
+               base_dir_.c_str()),
+      FileInfo("same.txt", kModTime1, kFileSize1, FileInfo::kInvalidIndex,
+               base_dir_.c_str()),
+  };
+
+  size_t count =
+      file_diff::WarnOnCaseCollisions(client_files, server_files, {}, {});
+  EXPECT_EQ(count, 1u);
+  ASSERT_EQ(log_ptr->warnings.size(), 1u);
+  EXPECT_TRUE(absl::StrContains(log_ptr->warnings[0], "foo.txt"));
+  EXPECT_TRUE(absl::StrContains(log_ptr->warnings[0], "Foo.txt"));
+
+  Log::Shutdown();
+}
+
+TEST_F(FileDiffGeneratorTest, WarnOnCaseCollisions_TruncatesExcessWarnings) {
+  auto log = std::make_unique<CapturingLog>(LogLevel::kWarning);
+  CapturingLog* log_ptr = log.get();
+  Log::Initialize(std::move(log));
+
+  std::vector<FileInfo> client_files;
+  for (int i = 0; i < 12; ++i) {
+    client_files.emplace_back("File" + std::to_string(i) + ".txt", kModTime1,
+                              kFileSize1, static_cast<uint32_t>(i * 2),
+                              nullptr);
+    client_files.emplace_back("file" + std::to_string(i) + ".txt", kModTime1,
+                              kFileSize1, static_cast<uint32_t>(i * 2 + 1),
+                              nullptr);
+  }
+
+  size_t count = file_diff::WarnOnCaseCollisions(client_files, {}, {}, {});
+  EXPECT_EQ(count, 12u);
+  // 10 detailed warnings + 1 summary line.
+  ASSERT_EQ(log_ptr->warnings.size(), 11u);
+  EXPECT_TRUE(absl::StrContains(log_ptr->warnings.back(), "2 additional"));
+
+  Log::Shutdown();
+}
+
+#if PLATFORM_WINDOWS
+TEST_F(FileDiffGeneratorTest, WarnOnCaseCollisions_UnicodeOnWindows) {
+  auto log = std::make_unique<CapturingLog>(LogLevel::kWarning);
+  CapturingLog* log_ptr = log.get();
+  Log::Initialize(std::move(log));
+
+  // "Привет.txt" vs "привет.txt" in UTF-8 using \u escapes (MSVC-safe).
+  const std::string upper_cyrillic = u8"\u041F\u0440\u0438\u0432\u0435\u0442.txt";
+  const std::string lower_cyrillic = u8"\u043F\u0440\u0438\u0432\u0435\u0442.txt";
+  std::vector<FileInfo> client_files = {
+      FileInfo(upper_cyrillic, kModTime1, kFileSize1, 0, nullptr),
+      FileInfo(lower_cyrillic, kModTime2, kFileSize2, 1, nullptr),
+  };
+
+  file_diff::Generate(std::move(client_files), {}, {}, {}, base_dir_,
+                      kNoCopyDest, kNoDoubleCheckMissing);
+  ASSERT_EQ(log_ptr->warnings.size(), 1u);
+  EXPECT_TRUE(absl::StrContains(log_ptr->warnings[0], upper_cyrillic));
+  EXPECT_TRUE(absl::StrContains(log_ptr->warnings[0], lower_cyrillic));
+
+  Log::Shutdown();
+}
+#endif
 
 }  // namespace
 }  // namespace cdc_ft

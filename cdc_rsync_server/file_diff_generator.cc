@@ -15,10 +15,17 @@
 #include "cdc_rsync_server/file_diff_generator.h"
 
 #include <algorithm>
+#include <unordered_map>
 
 #include "common/log.h"
 #include "common/path.h"
+#include "common/platform.h"
 #include "common/util.h"
+
+#if PLATFORM_WINDOWS
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
 
 namespace cdc_ft {
 namespace file_diff {
@@ -72,7 +79,148 @@ bool FilesMatch(const FileInfo& client_file, const FileInfo& server_file,
          (copy_dest.empty() || server_file.base_dir != copy_dest.c_str());
 }
 
+// Maximum number of individual case-collision warnings printed before
+// summarizing the rest.
+constexpr size_t kMaxCaseCollisionWarnings = 10;
+
+// Returns a case-folded version of |path| for case-insensitive comparison.
+std::string FoldCaseForPath(const std::string& path) {
+  bool is_ascii = true;
+  for (unsigned char c : path) {
+    if (c >= 0x80) {
+      is_ascii = false;
+      break;
+    }
+  }
+  if (is_ascii) {
+    std::string lower = path;
+    for (char& c : lower) {
+      if (c >= 'A' && c <= 'Z') {
+        c = static_cast<char>(c - 'A' + 'a');
+      }
+    }
+    return lower;
+  }
+#if PLATFORM_WINDOWS
+  std::wstring wide = Util::Utf8ToWideStr(path);
+  if (!wide.empty()) {
+    int len = LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_LOWERCASE, wide.data(),
+                            static_cast<int>(wide.size()), nullptr, 0, nullptr,
+                            nullptr, 0);
+    if (len > 0) {
+      std::wstring lower_wide(static_cast<size_t>(len), L'\0');
+      if (LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_LOWERCASE, wide.data(),
+                        static_cast<int>(wide.size()), &lower_wide[0], len,
+                        nullptr, nullptr, 0) > 0) {
+        return Util::WideToUtf8Str(lower_wide);
+      }
+    }
+  }
+#endif
+  std::string lower = path;
+  for (char& c : lower) {
+    if (c >= 'A' && c <= 'Z') {
+      c = static_cast<char>(c - 'A' + 'a');
+    }
+  }
+  return lower;
+}
+
 }  // namespace
+
+size_t WarnOnCaseCollisions(const std::vector<FileInfo>& client_files,
+                            const std::vector<FileInfo>& server_files,
+                            const std::vector<DirInfo>& client_dirs,
+                            const std::vector<DirInfo>& server_dirs) {
+  size_t collisions = 0;
+
+  std::unordered_map<std::string, const std::string*> seen_files;
+  seen_files.reserve(client_files.size());
+  for (const FileInfo& file : client_files) {
+    std::string key = FoldCaseForPath(file.filepath);
+    auto [it, inserted] = seen_files.emplace(std::move(key), &file.filepath);
+    if (!inserted && *it->second != file.filepath) {
+      ++collisions;
+      if (collisions <= kMaxCaseCollisionWarnings) {
+        LOG_WARNING(
+            "Warning: Case-insensitive filename collision between '%s' and "
+            "'%s'. On a case-insensitive filesystem, one file will overwrite "
+            "the other.",
+            *it->second, file.filepath);
+      }
+    }
+  }
+
+  for (const FileInfo& server_file : server_files) {
+    std::string key = FoldCaseForPath(server_file.filepath);
+    auto it = seen_files.find(key);
+    if (it != seen_files.end() && *it->second != server_file.filepath) {
+      const bool exact_match = std::any_of(
+          client_files.begin(), client_files.end(),
+          [&server_file](const FileInfo& f) {
+            return f.filepath == server_file.filepath;
+          });
+      if (exact_match) {
+        continue;
+      }
+      ++collisions;
+      if (collisions <= kMaxCaseCollisionWarnings) {
+        LOG_WARNING(
+            "Warning: Source file '%s' differs only in case from existing "
+            "destination file '%s'. On a case-insensitive filesystem, this may "
+            "overwrite the file and cause repeated transfers.",
+            *it->second, server_file.filepath);
+      }
+    }
+  }
+
+  std::unordered_map<std::string, const std::string*> seen_dirs;
+  seen_dirs.reserve(client_dirs.size());
+  for (const DirInfo& dir : client_dirs) {
+    std::string key = FoldCaseForPath(dir.filepath);
+    auto [it, inserted] = seen_dirs.emplace(std::move(key), &dir.filepath);
+    if (!inserted && *it->second != dir.filepath) {
+      ++collisions;
+      if (collisions <= kMaxCaseCollisionWarnings) {
+        LOG_WARNING(
+            "Warning: Case-insensitive directory collision between '%s' and "
+            "'%s'. On a case-insensitive filesystem, both directories will "
+            "merge.",
+            *it->second, dir.filepath);
+      }
+    }
+  }
+
+  for (const DirInfo& server_dir : server_dirs) {
+    std::string key = FoldCaseForPath(server_dir.filepath);
+    auto it = seen_dirs.find(key);
+    if (it != seen_dirs.end() && *it->second != server_dir.filepath) {
+      const bool exact_match = std::any_of(
+          client_dirs.begin(), client_dirs.end(),
+          [&server_dir](const DirInfo& d) {
+            return d.filepath == server_dir.filepath;
+          });
+      if (exact_match) {
+        continue;
+      }
+      ++collisions;
+      if (collisions <= kMaxCaseCollisionWarnings) {
+        LOG_WARNING(
+            "Warning: Source directory '%s' differs only in case from existing "
+            "destination directory '%s'.",
+            *it->second, server_dir.filepath);
+      }
+    }
+  }
+
+  if (collisions > kMaxCaseCollisionWarnings) {
+    LOG_WARNING(
+        "Warning: %u additional case-insensitive path collision(s) omitted.",
+        collisions - kMaxCaseCollisionWarnings);
+  }
+
+  return collisions;
+}
 
 Result Generate(std::vector<FileInfo>&& client_files,
                 std::vector<FileInfo>&& server_files,
@@ -94,6 +242,10 @@ Result Generate(std::vector<FileInfo>&& client_files,
   client_dirs.erase(
       std::unique(client_dirs.begin(), client_dirs.end(), DirPathEquals()),
       client_dirs.end());
+
+#if PLATFORM_WINDOWS
+  WarnOnCaseCollisions(client_files, server_files, client_dirs, server_dirs);
+#endif
 
   // Compare the arrays, sorting the files into the right buckets.
   std::vector<FileInfo>::iterator client_iter = client_files.begin();

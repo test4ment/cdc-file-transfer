@@ -12,8 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "common/platform.h"
+
+#if PLATFORM_WINDOWS
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#elif PLATFORM_LINUX
+#include <signal.h>
+#endif
 
 #include <string>
 #include <vector>
@@ -88,26 +94,10 @@ ReturnCode TagToMessage(cdc_ft::Tag tag,
   return ReturnCode::kGenericError;
 }
 
-}  // namespace
-
-int wmain(int argc, wchar_t* argv[]) {
-  // Convert args from wide to UTF8 strings.
-  std::vector<std::string> utf8_str_args;
-  utf8_str_args.reserve(argc);
-  for (int i = 0; i < argc; i++) {
-    utf8_str_args.push_back(cdc_ft::Util::WideToUtf8Str(argv[i]));
-  }
-
-  // Convert args from UTF8 strings to UTF8 c-strings.
-  std::vector<const char*> utf8_args;
-  utf8_args.reserve(argc);
-  for (const auto& utf8_str_arg : utf8_str_args) {
-    utf8_args.push_back(utf8_str_arg.c_str());
-  }
-
+int RunMain(int argc, const char* const* argv) {
   // Read parameters from the environment and the command line.
   cdc_ft::params::Parameters parameters;
-  if (!cdc_ft::params::Parse(argc, utf8_args.data(), &parameters)) {
+  if (!cdc_ft::params::Parse(argc, argv, &parameters)) {
     return 1;
   }
 
@@ -145,3 +135,32 @@ int wmain(int argc, wchar_t* argv[]) {
   }
   return static_cast<int>(code);
 }
+
+}  // namespace
+
+#if PLATFORM_WINDOWS
+int wmain(int argc, wchar_t* argv[]) {
+  // Convert args from wide to UTF8 strings.
+  std::vector<std::string> utf8_str_args;
+  utf8_str_args.reserve(argc);
+  for (int i = 0; i < argc; i++) {
+    utf8_str_args.push_back(cdc_ft::Util::WideToUtf8Str(argv[i]));
+  }
+
+  // Convert args from UTF8 strings to UTF8 c-strings.
+  std::vector<const char*> utf8_args;
+  utf8_args.reserve(argc);
+  for (const auto& utf8_str_arg : utf8_str_args) {
+    utf8_args.push_back(utf8_str_arg.c_str());
+  }
+
+  return RunMain(argc, utf8_args.data());
+}
+#else
+int main(int argc, const char* argv[]) {
+  // Ignore SIGPIPE so closed SSH/socket/pipe writes return EPIPE instead of
+  // terminating the process.
+  signal(SIGPIPE, SIG_IGN);
+  return RunMain(argc, argv);
+}
+#endif

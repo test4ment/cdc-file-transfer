@@ -118,14 +118,12 @@ absl::Status GetEnv(const std::string& name, std::string* value);
 // of other processes.
 absl::Status SetEnv(const std::string& name, const std::string& value);
 
-#if PLATFORM_WINDOWS
 // Returns the part before the actual directory path without trailing path
 // separator, i.e.
 // - the drive letter "C:" for "C:\path\to\file" or
 // - the network share "\\computer\share" for "\\computer\share\path\to\file".
 // Returns an empty string if there is no such prefix (e.g. relative paths).
 std::string GetDrivePrefix(const std::string& path);
-#endif
 
 // Gets the current working directory.
 std::string GetCwd();

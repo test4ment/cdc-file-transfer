@@ -53,7 +53,6 @@ cc_library(
     name = "cdc_rsync_client",
     srcs = ["cdc_rsync_client.cc"],
     hdrs = ["cdc_rsync_client.h"],
-    target_compatible_with = ["@platforms//os:windows"],
     deps = [
         ":file_finder_and_sender",
         ":parallel_file_opener",

@@ -169,7 +169,7 @@ class CdcRsyncClient {
   Options options_;
   std::vector<std::string> sources_;
   const std::string destination_;
-  WinProcessFactory process_factory_;
+  PlatformProcessFactory process_factory_;
   std::unique_ptr<RemoteUtil> remote_util_;
   std::unique_ptr<SocketFinalizer> socket_finalizer_;
   ClientSocket socket_;

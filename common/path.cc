@@ -172,11 +172,12 @@ absl::Status GetExeDir(std::string* dir) {
   }
   std::string exe_path = Util::WideToUtf8Str(wide_exe_path);
 #elif PLATFORM_LINUX
-  char exe_path[PATH_MAX];
-  ssize_t count = readlink("/proc/self/exe", exe_path, PATH_MAX);
+  char exe_path_buf[PATH_MAX];
+  ssize_t count = readlink("/proc/self/exe", exe_path_buf, sizeof(exe_path_buf));
   if (count == -1) {
     return MakeStatus("readlink() failed");
   }
+  std::string exe_path(exe_path_buf, static_cast<size_t>(count));
 #endif
 
   *dir = DirName(exe_path);
@@ -354,7 +355,6 @@ absl::Status SetEnv(const std::string& name, const std::string& value) {
 #endif
 }
 
-#if PLATFORM_WINDOWS
 std::string GetDrivePrefix(const std::string& path) {
   if (path.empty()) {
     return std::string();
@@ -393,7 +393,6 @@ std::string GetDrivePrefix(const std::string& path) {
   // E.g. "\\c\s" or "\\c\s\path\to\file"
   return path.substr(0, fourth_backslash_pos);
 }
-#endif  // if PLATFORM_WINDOWS
 
 std::string GetCwd() { return std::filesystem::current_path().u8string(); }
 

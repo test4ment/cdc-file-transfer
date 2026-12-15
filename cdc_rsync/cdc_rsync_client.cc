@@ -448,7 +448,7 @@ absl::Status CdcRsyncClient::StartServer(const ServerArch& arch) {
 
     std::string server_path = path::Join(exe_dir, arch.CdcServerFilename());
     start_info.command = absl::StrFormat(
-        "%s %s", RemoteUtil::QuoteForWindows(server_path), component_args);
+        "%s %s", RemoteUtil::QuoteForLocalShell(server_path), component_args);
   }
 
   // Capture stdout and stderr so we can parse the server port and error
@@ -1158,16 +1158,28 @@ absl::Status CdcRsyncClient::FindLocalDestinationFiles() {
 
   local_destination_ = destination_;
   path::FixPathSeparators(&local_destination_);
-  path::EnsureEndsWithPathSeparator(&local_destination_);
   RETURN_IF_ERROR(path::ExpandPathVariables(&local_destination_),
                   "Failed to expand destination '%s'", local_destination_);
+#if !PLATFORM_WINDOWS
+  while (local_destination_.size() > 1 && local_destination_.back() == '/' &&
+         local_destination_[local_destination_.size() - 2] == '/') {
+    local_destination_.pop_back();
+  }
+#endif
+  path::EnsureEndsWithPathSeparator(&local_destination_);
 
   local_copy_dest_ = options_.copy_dest;
   if (!local_copy_dest_.empty()) {
     path::FixPathSeparators(&local_copy_dest_);
-    path::EnsureEndsWithPathSeparator(&local_copy_dest_);
     RETURN_IF_ERROR(path::ExpandPathVariables(&local_copy_dest_),
                     "Failed to expand copy_dest '%s'", local_copy_dest_);
+#if !PLATFORM_WINDOWS
+    while (local_copy_dest_.size() > 1 && local_copy_dest_.back() == '/' &&
+           local_copy_dest_[local_copy_dest_.size() - 2] == '/') {
+      local_copy_dest_.pop_back();
+    }
+#endif
+    path::EnsureEndsWithPathSeparator(&local_copy_dest_);
   }
 
   for (const PathFilter::Rule& rule : options_.filter.GetRules()) {

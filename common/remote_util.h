@@ -27,7 +27,6 @@
 namespace cdc_ft {
 
 // Utilities for executing remote commands on a remote device through SSH.
-// Windows-only.
 class RemoteUtil {
  public:
   // |user_host| is the SSH [user@]host of the remote instance.
@@ -140,6 +139,14 @@ class RemoteUtil {
   // foo\      -> "foo\\"
   // foo\\"bar -> "foo\\\\\"bar".
   static std::string QuoteForWindows(const std::string& argument);
+
+  // Quotes and escapes a command line argument for a POSIX /bin/sh command
+  // line using single quotes (e.g. foo'bar -> 'foo'\''bar').
+  static std::string QuoteForPosixShell(const std::string& argument);
+
+  // Quotes a command line argument for the local host shell (QuoteForWindows on
+  // Windows, QuoteForPosixShell on Linux/POSIX).
+  static std::string QuoteForLocalShell(const std::string& argument);
 
   // Quotes and escapes a command line arguments for use in SSH command. The
   // argument is first escaped and quoted for Linux using double quotes and then

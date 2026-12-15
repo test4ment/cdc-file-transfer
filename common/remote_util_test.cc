@@ -22,7 +22,11 @@ namespace cdc_ft {
 namespace {
 
 constexpr char kUserHost[] = "user@example.com";
+#if PLATFORM_WINDOWS
 constexpr char kUserHostArg[] = "\"user@example.com\"";
+#else
+constexpr char kUserHostArg[] = "'user@example.com'";
+#endif
 
 constexpr int kLocalPort = 23456;
 constexpr int kRemotePort = 34567;
@@ -54,7 +58,7 @@ class RemoteUtilTest : public ::testing::Test {
     }
   }
 
-  WinProcessFactory process_factory_;
+  PlatformProcessFactory process_factory_;
   RemoteUtil util_;
 };
 
@@ -111,6 +115,15 @@ TEST_F(RemoteUtilTest, QuoteForWindows) {
   EXPECT_EQ(RemoteUtil::QuoteForWindows("\"foo\""), "\"\\\"foo\\\"\"");
   EXPECT_EQ(RemoteUtil::QuoteForWindows("\" \\file.txt"),
             "\"\\\" \\file.txt\"");
+}
+
+TEST_F(RemoteUtilTest, QuoteForPosixShell) {
+  EXPECT_EQ(RemoteUtil::QuoteForPosixShell("foo"), "'foo'");
+  EXPECT_EQ(RemoteUtil::QuoteForPosixShell("foo bar"), "'foo bar'");
+  EXPECT_EQ(RemoteUtil::QuoteForPosixShell("foo'bar"), "'foo'\\''bar'");
+  EXPECT_EQ(RemoteUtil::QuoteForPosixShell("$HOME; rm -rf /"),
+            "'$HOME; rm -rf /'");
+  EXPECT_EQ(RemoteUtil::QuoteForPosixShell("a\\b\"c"), "'a\\b\"c'");
 }
 
 TEST_F(RemoteUtilTest, QuoteForSsh) {

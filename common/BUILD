@@ -350,12 +350,14 @@ cc_test(
 
 cc_library(
     name = "process",
-    srcs = ["process_win.cc"],
+    srcs = ["process.cc"] + select({
+        "//tools:windows": ["process_win.cc"],
+        "//conditions:default": ["process_posix.cc"],
+    }),
     hdrs = ["process.h"],
-    target_compatible_with = ["@platforms//os:windows"],
     deps = [
         ":log",
-        ":scoped_handle",
+        ":platform",
         ":status",
         ":status_test_macros",
         ":stopwatch",
@@ -363,7 +365,10 @@ cc_library(
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings:str_format",
-    ],
+    ] + select({
+        "//tools:windows": [":scoped_handle"],
+        "//conditions:default": [],
+    }),
 )
 
 cc_test(

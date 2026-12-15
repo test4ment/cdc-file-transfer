@@ -31,7 +31,7 @@ class StubProcessFactory : public ProcessFactory {
   using ProcessHandlerFn = std::function<void(
       std::string* std_out, std::string* std_err, uint32_t* exit_code)>;
 
-  virtual StubProcessFactory::~StubProcessFactory();
+  ~StubProcessFactory() override;
 
   // ProcessFactory:
   std::unique_ptr<Process> Create(const ProcessStartInfo& start_info) override;

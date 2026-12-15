@@ -156,7 +156,8 @@ absl::StatusOr<ServerArch> ServerArch::DetectFromRemoteDevice(
   // Note: That space after PROCESSOR_ARCHITECTURE is important or else Windows
   //       command magic interprets quotes as part of the string.
   std::string arch_out;
-  std::string windows_cmd = "\"cmd /C set PROCESSOR_ARCHITECTURE \"";
+  std::string windows_cmd =
+      RemoteUtil::QuoteForLocalShell("cmd /C set PROCESSOR_ARCHITECTURE ");
   status = remote_util->RunWithCapture(windows_cmd,
                                        "set PROCESSOR_ARCHITECTURE", &arch_out,
                                        nullptr, ArchType::kWindows_x86_64);
@@ -226,7 +227,7 @@ std::string ServerArch::GetStartServerCommand(int exit_code_not_found,
   std::string server_path = RemoteToolsBinDir() + CdcServerFilename();
 
   if (IsWindowsArchType(type_)) {
-    return RemoteUtil::QuoteForWindows(
+    return RemoteUtil::QuoteForLocalShell(
         absl::StrFormat("powershell -Command "
                         "Set-StrictMode -Version 2; "
                         "$ErrorActionPreference = 'Stop'; "
@@ -239,8 +240,14 @@ std::string ServerArch::GetStartServerCommand(int exit_code_not_found,
   }
 
   if (IsLinuxArchType(type_)) {
-    return absl::StrFormat("if [ ! -f %s ]; then exit %i; fi; %s %s",
-                           server_path, exit_code_not_found, server_path, args);
+    std::string cmd = absl::StrFormat(
+        "if [ ! -f %s ]; then exit %i; fi; %s %s", server_path,
+        exit_code_not_found, server_path, args);
+#if PLATFORM_WINDOWS
+    return cmd;
+#else
+    return RemoteUtil::QuoteForPosixShell(cmd);
+#endif
   }
 
   assert(!kErrorArchTypeUnhandled);

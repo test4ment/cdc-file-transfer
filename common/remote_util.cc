@@ -99,9 +99,9 @@ absl::Status RemoteUtil::Scp(std::vector<std::string> source_filepaths,
   for (const std::string& sourceFilePath : source_filepaths) {
     // Workaround for scp thinking that C is a host in C:\path\to\foo.
     if (absl::StrContains(path::GetDrivePrefix(sourceFilePath), ":")) {
-      source_args += QuoteForWindows("//./" + sourceFilePath) + " ";
+      source_args += QuoteForLocalShell("//./" + sourceFilePath) + " ";
     } else {
-      source_args += QuoteForWindows(sourceFilePath) + " ";
+      source_args += QuoteForLocalShell(sourceFilePath) + " ";
     }
   }
 
@@ -112,7 +112,7 @@ absl::Status RemoteUtil::Scp(std::vector<std::string> source_filepaths,
       "%s %s %s -p -T "
       "%s %s:%s",
       scp_command_, quiet_ || verbosity_ < 2 ? "-q" : "", compress ? "-C" : "",
-      source_args, QuoteForWindows(user_host_), QuoteForWindows(dest));
+      source_args, QuoteForLocalShell(user_host_), QuoteForLocalShell(dest));
   start_info.name = "scp";
   start_info.forward_output_to_log = forward_output_to_log_;
 
@@ -134,7 +134,7 @@ absl::Status RemoteUtil::Sftp(const std::string& commands,
   start_info.command = absl::StrFormat(
       "%s %s %s -p -b %s %s", sftp_command_,
       quiet_ || verbosity_ < 2 ? "-q" : "", compress ? "-C" : "",
-      QuoteForWindows(cmd_path), QuoteForWindows(user_host_));
+      QuoteForLocalShell(cmd_path), QuoteForLocalShell(user_host_));
   start_info.name = "sftp";
   start_info.startup_dir = initial_local_dir;
   start_info.forward_output_to_log = forward_output_to_log_;
@@ -230,7 +230,7 @@ ProcessStartInfo RemoteUtil::BuildProcessStartInfoForSshInternal(
       "%s %s",
       ssh_command_, GetFlagsForArch(remote_arch_type),
       quiet_ || verbosity_ < 2 ? "-q" : "", forward_arg,
-      QuoteForWindows(user_host_), remote_command_arg);
+      QuoteForLocalShell(user_host_), remote_command_arg);
   start_info.forward_output_to_log = forward_output_to_log_;
   start_info.flags = ProcessFlags::kNoWindow;
   return start_info;
@@ -244,6 +244,29 @@ std::string RemoteUtil::QuoteForWindows(const std::string& argument) {
   escaped = std::regex_replace(escaped, std::regex(R"(")"), R"(\")");
   // Quote.
   return absl::StrCat("\"", escaped, "\"");
+}
+
+std::string RemoteUtil::QuoteForPosixShell(const std::string& argument) {
+  std::string quoted;
+  quoted.reserve(argument.size() + 2);
+  quoted.push_back('\'');
+  for (char c : argument) {
+    if (c == '\'') {
+      quoted.append("'\\''");
+    } else {
+      quoted.push_back(c);
+    }
+  }
+  quoted.push_back('\'');
+  return quoted;
+}
+
+std::string RemoteUtil::QuoteForLocalShell(const std::string& argument) {
+#if PLATFORM_WINDOWS
+  return QuoteForWindows(argument);
+#else
+  return QuoteForPosixShell(argument);
+#endif
 }
 
 std::string RemoteUtil::QuoteForSsh(const std::string& argument) {

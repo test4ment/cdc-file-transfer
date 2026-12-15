@@ -23,6 +23,7 @@
 
 #include "absl/status/status.h"
 #include "common/log.h"
+#include "common/platform.h"
 
 namespace cdc_ft {
 
@@ -149,6 +150,7 @@ class ProcessFactory {
   absl::Status Run(const ProcessStartInfo& start_info);
 };
 
+#if PLATFORM_WINDOWS
 // Creates Windows processes.
 class WinProcessFactory : public ProcessFactory {
  public:
@@ -157,6 +159,20 @@ class WinProcessFactory : public ProcessFactory {
   // ProcessFactory:
   std::unique_ptr<Process> Create(const ProcessStartInfo& start_info) override;
 };
+
+using PlatformProcessFactory = WinProcessFactory;
+#elif PLATFORM_LINUX
+// Creates POSIX processes.
+class PosixProcessFactory : public ProcessFactory {
+ public:
+  ~PosixProcessFactory() override;
+
+  // ProcessFactory:
+  std::unique_ptr<Process> Create(const ProcessStartInfo& start_info) override;
+};
+
+using PlatformProcessFactory = PosixProcessFactory;
+#endif
 
 inline ProcessFlags operator|(ProcessFlags a, ProcessFlags b) {
   using T = std::underlying_type_t<ProcessFlags>;

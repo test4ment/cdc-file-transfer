@@ -135,23 +135,23 @@ endif()
 add_library(cdc_blake3 STATIC ${BLAKE3_SRCS})
 target_include_directories(cdc_blake3 PUBLIC ${blake3_SOURCE_DIR}/c)
 
+# JsonCpp 1.9.5 (matching WORKSPACE)
+FetchContent_Declare(
+  jsoncpp
+  URL https://github.com/open-source-parsers/jsoncpp/archive/refs/tags/1.9.5.tar.gz
+  URL_HASH SHA256=f409856e5920c18d0c2fb85276e24ee607d2a09b5e7d5f0a371368903c275da2
+  DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+)
+FetchContent_MakeAvailable(jsoncpp)
+
+add_library(cdc_jsoncpp STATIC
+  ${jsoncpp_SOURCE_DIR}/src/lib_json/json_reader.cpp
+  ${jsoncpp_SOURCE_DIR}/src/lib_json/json_value.cpp
+  ${jsoncpp_SOURCE_DIR}/src/lib_json/json_writer.cpp
+)
+target_include_directories(cdc_jsoncpp PUBLIC ${jsoncpp_SOURCE_DIR}/include)
+
 if(WIN32)
-  # JsonCpp 1.9.5 (matching WORKSPACE)
-  FetchContent_Declare(
-    jsoncpp
-    URL https://github.com/open-source-parsers/jsoncpp/archive/refs/tags/1.9.5.tar.gz
-    URL_HASH SHA256=f409856e5920c18d0c2fb85276e24ee607d2a09b5e7d5f0a371368903c275da2
-    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
-  )
-  FetchContent_MakeAvailable(jsoncpp)
-
-  add_library(cdc_jsoncpp STATIC
-    ${jsoncpp_SOURCE_DIR}/src/lib_json/json_reader.cpp
-    ${jsoncpp_SOURCE_DIR}/src/lib_json/json_value.cpp
-    ${jsoncpp_SOURCE_DIR}/src/lib_json/json_writer.cpp
-  )
-  target_include_directories(cdc_jsoncpp PUBLIC ${jsoncpp_SOURCE_DIR}/include)
-
   # dirent 1.23.2 (matching WORKSPACE, for common/dir_iter on Windows)
   FetchContent_Declare(
     dirent
@@ -246,6 +246,8 @@ set(COMMON_SRCS
   common/path.cc
   common/path_filter.cc
   common/port_range_parser.cc
+  common/process.cc
+  common/remote_util.cc
   common/semaphore.cc
   common/server_socket.cc
   common/socket.cc
@@ -261,9 +263,12 @@ if(WIN32)
     common/file_watcher_win.cc
     common/port_manager_win.cc
     common/process_win.cc
-    common/remote_util.cc
     common/scoped_handle_win.cc
     common/sdk_util.cc
+  )
+elseif(UNIX)
+  list(APPEND COMMON_SRCS
+    common/process_posix.cc
   )
 endif()
 
@@ -326,92 +331,105 @@ if(UNIX AND CMAKE_BUILD_TYPE STREQUAL "Release")
 endif()
 
 # ------------------------------------------------------------------------------
-# cdc_rsync client library & executable (Windows)
+# cdc_rsync client library & executable
 # ------------------------------------------------------------------------------
 
-if(WIN32)
-  add_library(cdc_rsync_client_lib STATIC
-    cdc_rsync/cdc_rsync_client.cc
-    cdc_rsync/params.cc
-    cdc_rsync/progress_tracker.cc
-    cdc_rsync/server_arch.cc
-  )
-  target_link_libraries(cdc_rsync_client_lib PUBLIC
-    cdc_rsync_base
-    cdc_jsoncpp
-  )
+add_library(cdc_rsync_client_lib STATIC
+  cdc_rsync/cdc_rsync_client.cc
+  cdc_rsync/params.cc
+  cdc_rsync/progress_tracker.cc
+  cdc_rsync/server_arch.cc
+)
+target_link_libraries(cdc_rsync_client_lib PUBLIC
+  cdc_rsync_base
+  cdc_jsoncpp
+)
 
-  add_executable(cdc_rsync
-    cdc_rsync/main.cc
-  )
-  target_link_libraries(cdc_rsync PRIVATE cdc_rsync_client_lib)
+add_executable(cdc_rsync
+  cdc_rsync/main.cc
+)
+target_link_libraries(cdc_rsync PRIVATE cdc_rsync_client_lib)
+if(UNIX AND CMAKE_BUILD_TYPE STREQUAL "Release")
+  target_link_options(cdc_rsync PRIVATE -Wl,--gc-sections -Wl,--strip-all)
 endif()
 
 # ------------------------------------------------------------------------------
 # Unit tests
 # ------------------------------------------------------------------------------
 
+add_library(cdc_test_support STATIC
+  cmake/test_main_cmake.cc
+  common/fake_socket.cc
+  common/stub_process.cc
+  common/testing_clock.cc
+)
+target_compile_definitions(cdc_test_support PRIVATE
+  CDC_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+target_link_libraries(cdc_test_support PUBLIC
+  cdc_common
+  gtest
+)
+
+set(TESTS_COMMON_SRCS
+  common/ansi_filter_test.cc
+  common/arch_type_test.cc
+  common/buffer_test.cc
+  common/dir_iter_test.cc
+  common/errno_mapping_test.cc
+  common/gamelet_component_test.cc
+  common/log_test.cc
+  common/path_filter_test.cc
+  common/path_test.cc
+  common/port_range_parser_test.cc
+  common/remote_util_test.cc
+  common/semaphore_test.cc
+  common/stopwatch_test.cc
+  common/thread_safe_map_test.cc
+  common/threadpool_test.cc
+  common/url_test.cc
+  common/util_test.cc
+)
 if(WIN32)
-  add_library(cdc_test_support STATIC
-    cmake/test_main_cmake.cc
-    common/fake_socket.cc
-    common/stub_process.cc
-    common/testing_clock.cc
-  )
-  target_compile_definitions(cdc_test_support PRIVATE
-    CDC_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
-  )
-  target_link_libraries(cdc_test_support PUBLIC
-    cdc_common
-    gtest
-  )
-
-  add_executable(tests_common
-    common/ansi_filter_test.cc
-    common/arch_type_test.cc
-    common/buffer_test.cc
-    common/dir_iter_test.cc
-    common/errno_mapping_test.cc
+  list(APPEND TESTS_COMMON_SRCS
     common/file_watcher_win_test.cc
-    common/gamelet_component_test.cc
-    common/log_test.cc
-    common/path_filter_test.cc
-    common/path_test.cc
     common/port_manager_test.cc
-    common/port_range_parser_test.cc
     common/process_test.cc
-    common/remote_util_test.cc
     common/sdk_util_test.cc
-    common/semaphore_test.cc
-    common/stopwatch_test.cc
-    common/thread_safe_map_test.cc
-    common/threadpool_test.cc
-    common/url_test.cc
-    common/util_test.cc
   )
-  target_link_libraries(tests_common PRIVATE cdc_test_support)
-
-  add_executable(tests_cdc_rsync
-    cdc_rsync/file_finder_and_sender_test.cc
-    cdc_rsync/parallel_file_opener_test.cc
-    cdc_rsync/params_test.cc
-    cdc_rsync/progress_tracker_test.cc
-    cdc_rsync/server_arch_test.cc
-    cdc_rsync/zstd_stream_test.cc
-    cdc_rsync/base/cdc_interface_test.cc
-    cdc_rsync/base/message_pump_test.cc
-    cdc_rsync_server/file_deleter_and_sender_test.cc
-    cdc_rsync_server/file_diff_generator_test.cc
-    cdc_rsync_server/file_finder_test.cc
+elseif(UNIX)
+  list(APPEND TESTS_COMMON_SRCS
+    common/process_posix_test.cc
   )
-  target_link_libraries(tests_cdc_rsync PRIVATE
-    cdc_rsync_client_lib
-    cdc_rsync_server_lib
-    cdc_test_support
-  )
-
-  add_executable(tests_fastcdc
-    fastcdc/fastcdc_test.cc
-  )
-  target_link_libraries(tests_fastcdc PRIVATE cdc_test_support)
 endif()
+add_executable(tests_common ${TESTS_COMMON_SRCS})
+target_link_libraries(tests_common PRIVATE cdc_test_support)
+
+set(TESTS_CDC_RSYNC_SRCS
+  cdc_rsync/parallel_file_opener_test.cc
+  cdc_rsync/params_test.cc
+  cdc_rsync/progress_tracker_test.cc
+  cdc_rsync/server_arch_test.cc
+  cdc_rsync/zstd_stream_test.cc
+  cdc_rsync/base/cdc_interface_test.cc
+  cdc_rsync/base/message_pump_test.cc
+  cdc_rsync_server/file_deleter_and_sender_test.cc
+  cdc_rsync_server/file_diff_generator_test.cc
+  cdc_rsync_server/file_finder_test.cc
+)
+if(WIN32)
+  list(APPEND TESTS_CDC_RSYNC_SRCS
+    cdc_rsync/file_finder_and_sender_test.cc
+  )
+endif()
+add_executable(tests_cdc_rsync ${TESTS_CDC_RSYNC_SRCS})
+target_link_libraries(tests_cdc_rsync PRIVATE
+  cdc_rsync_client_lib
+  cdc_rsync_server_lib
+  cdc_test_support
+)
+
+add_executable(tests_fastcdc
+  fastcdc/fastcdc_test.cc
+)
+target_link_libraries(tests_fastcdc PRIVATE cdc_test_support)

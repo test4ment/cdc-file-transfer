@@ -8,8 +8,62 @@ to split up files into chunks.
 
 ## Fork
 
-The first and only reason for this fork is to implement remote windows file transfer.
-Also, you can find linux/windows binaries in releases!
+This fork extends `cdc_rsync` beyond the original Windows-to-Linux push-only workflow:
+
+- **Remote Windows-to-Windows sync** (requires OpenSSH Server on the remote Windows machine and `cdc_rsync_server.exe` next to `cdc_rsync`).
+- **Pull (remote-to-local) sync** from both remote Windows and Linux hosts, including multiple sources (`:path` shorthand), wildcards, paths with spaces / `~` / `$VAR`, `--files-from`, `-z` compression, and `--delete`.
+- **Native Linux `cdc_rsync` client** capable of syncing locally and pushing/pulling against both Linux and Windows remotes (place `cdc_rsync`, `cdc_rsync_server`, and `cdc_rsync_server.exe` in the same folder).
+- **CMake builds** for both Windows (MSVC) and Linux (GCC/Clang). Prebuilt Linux and Windows binaries are also available in Releases.
+
+### Examples
+
+**Windows client -> remote Windows (push):**
+```powershell
+cdc_rsync.exe C:\path\to\assets\* user@win-host:C:\dest\assets -vrz
+cdc_rsync.exe C:\path\to\assets\* user@win-host:%USERPROFILE%\Desktop\assets -vr
+```
+
+**Windows client <- remote Windows or Linux (pull):**
+```powershell
+# Pull from remote Windows
+cdc_rsync.exe user@win-host:C:\path\to\assets\* C:\local\dest -vrz
+
+# Pull from remote Linux (paths with spaces & wildcards)
+cdc_rsync.exe user@linux-host:"/path/with spaces/dir/*" C:\local\dest -vrz --delete
+
+# Pull multiple remote sources on the same host (:path shorthand)
+cdc_rsync.exe user@linux-host:~/dir/a.txt :~/dir/b.txt C:\local\dest -v
+
+# Pull a file list using --files-from with a remote base directory
+cdc_rsync.exe --files-from=files.txt user@linux-host:~/project C:\local\dest -vz
+```
+
+**Linux client <-> remote Windows or Linux (push, pull, local):**
+```bash
+# Push from Linux to remote Windows
+./cdc_rsync /path/to/assets/ user@win-host:'C:\dest\assets' -vrz
+
+# Pull from remote Windows to Linux
+./cdc_rsync user@win-host:'C:\path\to\assets\*' /local/dest -vrz
+
+# Push / pull between Linux hosts (including $VAR / ~ and spaces)
+./cdc_rsync "/path/with spaces/" user@linux-host:'$HOME/my dest/' -vrz
+./cdc_rsync user@linux-host:'~/my dest/*' /local/dest -vrz --delete
+
+# Local Linux sync
+./cdc_rsync /src/dir/ /dst/dir/ -vrz --delete
+```
+
+**Building with CMake (Windows MSVC & Linux):**
+```bash
+# Linux (builds cdc_rsync and cdc_rsync_server)
+cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j --target cdc_rsync cdc_rsync_server
+
+# Windows (MSVC Developer Command Prompt + Ninja)
+cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build --target cdc_rsync cdc_rsync_server
+```
 
 ## History
 
@@ -171,7 +225,7 @@ In one case, the game is streamed via `sshfs`, in the other case we use
 | `cdc_rsync`                  | From                 | To                   |
 |:-----------------------------|:--------------------:|:--------------------:|
 | Windows x86_64               | &check;              | &check;              |
-| Ubuntu 22.04 x86_64          | &cross; <sup>1</sup> | &check;              |
+| Ubuntu 22.04 x86_64          | &check;              | &check;              |
 | Ubuntu 22.04 aarch64         | &cross;              | &cross;              |
 | macOS 13 x86_64 <sup>2</sup> | &cross;              | &cross;              |
 | macOS 13 aarch64 <sup>2</sup>| &cross;              | &cross;              |
@@ -240,9 +294,9 @@ The two tools CDC RSync and CDC Stream can be built and used independently.
   bazel build --config windows --compilation_mode=opt --copt=/GL //cdc_rsync //cdc_rsync_server
   ```
   Copy `bazel-bin\cdc_rsync_server\cdc_rsync_server.exe` to `bazel-bin\cdc_rsync`.
-* Alternatively, on Windows with MSVC + CMake + Ninja (after initializing `third_party/absl`, `third_party/protobuf`, `third_party/googletest`):
+* Alternatively, on Windows (MSVC + Ninja) or Linux (GCC/Clang) with CMake (after initializing `third_party/absl`, `third_party/protobuf`, `third_party/googletest`):
   ```
-  cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+  cmake -B build -DCMAKE_BUILD_TYPE=Release
   cmake --build build --target cdc_rsync cdc_rsync_server
   ```
 * For syncing to Linux, copy the Linux build output file `cdc_rsync_server` from 

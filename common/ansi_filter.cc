@@ -14,6 +14,8 @@
 
 #include "common/ansi_filter.h"
 
+#include <cstdint>
+
 namespace cdc_ft {
 namespace ansi_filter {
 namespace {

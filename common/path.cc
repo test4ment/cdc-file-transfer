@@ -226,16 +226,35 @@ absl::Status ExpandPathVariables(std::string* path) {
   *path = Util::WideToUtf8Str(wchar_expanded);
   return absl::OkStatus();
 #else
-  // Exclude command substitution. It.s not what users of this method would
+  // Expand leading "~" or "~/" directly via $HOME so spaces and special
+  // characters in the rest of the path don't cause wordexp() to split or fail.
+  if (*path == "~" || absl::StartsWith(*path, "~/")) {
+    std::string home;
+    if (GetEnv("HOME", &home).ok() && !home.empty()) {
+      *path = home + path->substr(1);
+    }
+  }
+  if (path->find('$') == std::string::npos && !absl::StartsWith(*path, "~") &&
+      path->find('*') == std::string::npos &&
+      path->find('?') == std::string::npos) {
+    return absl::OkStatus();
+  }
+  // Exclude command substitution. It's not what users of this method would
   // expect and could lead to security issues.
-  wordexp_t res;
-  wordexp(path->c_str(), &res, WRDE_NOCMD);
+  wordexp_t res{};
+  int err = wordexp(path->c_str(), &res, WRDE_NOCMD);
+  if (err != 0) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "Failed to expand path '%s' (wordexp error %i)", *path, err));
+  }
   if (res.we_wordc > 1) {
     wordfree(&res);
     return absl::InvalidArgumentError(
         "Path expands to multiple results (did you use * etc. ?");
   }
-  *path = res.we_wordv[0];
+  if (res.we_wordc == 1) {
+    *path = res.we_wordv[0];
+  }
   wordfree(&res);
   return absl::OkStatus();
 #endif

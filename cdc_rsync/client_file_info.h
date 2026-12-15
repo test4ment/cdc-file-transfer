@@ -17,6 +17,7 @@
 #ifndef CDC_RSYNC_CLIENT_FILE_INFO_H_
 #define CDC_RSYNC_CLIENT_FILE_INFO_H_
 
+#include <cstdint>
 #include <string>
 
 namespace cdc_ft {

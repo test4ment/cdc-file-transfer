@@ -5,6 +5,8 @@ project(cdc_file_transfer LANGUAGES C CXX)
 
 if(MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8)
   enable_language(ASM_MASM)
+elseif(UNIX AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+  enable_language(ASM)
 endif()
 
 set(CMAKE_CXX_STANDARD 17)
@@ -85,12 +87,21 @@ add_library(cdc_zstd STATIC
   ${zstd_SOURCE_DIR}/lib/decompress/zstd_decompress.c
   ${zstd_SOURCE_DIR}/lib/decompress/zstd_decompress_block.c
 )
+if(UNIX AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+  target_sources(cdc_zstd PRIVATE
+    ${zstd_SOURCE_DIR}/lib/decompress/huf_decompress_amd64.S
+  )
+endif()
 target_compile_definitions(cdc_zstd PUBLIC ZSTD_MULTITHREAD)
 target_include_directories(cdc_zstd PUBLIC
   ${zstd_SOURCE_DIR}
   ${zstd_SOURCE_DIR}/lib
   ${zstd_SOURCE_DIR}/lib/common
 )
+if(UNIX)
+  find_package(Threads REQUIRED)
+  target_link_libraries(cdc_zstd PUBLIC Threads::Threads)
+endif()
 
 # BLAKE3 1.3.1 (matching WORKSPACE)
 FetchContent_Declare(
@@ -113,34 +124,43 @@ if(MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8)
     ${blake3_SOURCE_DIR}/c/blake3_sse2_x86-64_windows_msvc.asm
     ${blake3_SOURCE_DIR}/c/blake3_sse41_x86-64_windows_msvc.asm
   )
+elseif(UNIX AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+  list(APPEND BLAKE3_SRCS
+    ${blake3_SOURCE_DIR}/c/blake3_avx2_x86-64_unix.S
+    ${blake3_SOURCE_DIR}/c/blake3_avx512_x86-64_unix.S
+    ${blake3_SOURCE_DIR}/c/blake3_sse2_x86-64_unix.S
+    ${blake3_SOURCE_DIR}/c/blake3_sse41_x86-64_unix.S
+  )
 endif()
 add_library(cdc_blake3 STATIC ${BLAKE3_SRCS})
 target_include_directories(cdc_blake3 PUBLIC ${blake3_SOURCE_DIR}/c)
 
-# JsonCpp 1.9.5 (matching WORKSPACE)
-FetchContent_Declare(
-  jsoncpp
-  URL https://github.com/open-source-parsers/jsoncpp/archive/refs/tags/1.9.5.tar.gz
-  URL_HASH SHA256=f409856e5920c18d0c2fb85276e24ee607d2a09b5e7d5f0a371368903c275da2
-  DOWNLOAD_EXTRACT_TIMESTAMP TRUE
-)
-FetchContent_MakeAvailable(jsoncpp)
+if(WIN32)
+  # JsonCpp 1.9.5 (matching WORKSPACE)
+  FetchContent_Declare(
+    jsoncpp
+    URL https://github.com/open-source-parsers/jsoncpp/archive/refs/tags/1.9.5.tar.gz
+    URL_HASH SHA256=f409856e5920c18d0c2fb85276e24ee607d2a09b5e7d5f0a371368903c275da2
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+  )
+  FetchContent_MakeAvailable(jsoncpp)
 
-add_library(cdc_jsoncpp STATIC
-  ${jsoncpp_SOURCE_DIR}/src/lib_json/json_reader.cpp
-  ${jsoncpp_SOURCE_DIR}/src/lib_json/json_value.cpp
-  ${jsoncpp_SOURCE_DIR}/src/lib_json/json_writer.cpp
-)
-target_include_directories(cdc_jsoncpp PUBLIC ${jsoncpp_SOURCE_DIR}/include)
+  add_library(cdc_jsoncpp STATIC
+    ${jsoncpp_SOURCE_DIR}/src/lib_json/json_reader.cpp
+    ${jsoncpp_SOURCE_DIR}/src/lib_json/json_value.cpp
+    ${jsoncpp_SOURCE_DIR}/src/lib_json/json_writer.cpp
+  )
+  target_include_directories(cdc_jsoncpp PUBLIC ${jsoncpp_SOURCE_DIR}/include)
 
-# dirent 1.23.2 (matching WORKSPACE, for common/dir_iter on Windows)
-FetchContent_Declare(
-  dirent
-  URL https://github.com/tronkko/dirent/archive/refs/tags/1.23.2.tar.gz
-  URL_HASH SHA256=f72d39e3c39610b6901e391b140aa69b51e0eb99216939ed5e547b5dad03afb1
-  DOWNLOAD_EXTRACT_TIMESTAMP TRUE
-)
-FetchContent_MakeAvailable(dirent)
+  # dirent 1.23.2 (matching WORKSPACE, for common/dir_iter on Windows)
+  FetchContent_Declare(
+    dirent
+    URL https://github.com/tronkko/dirent/archive/refs/tags/1.23.2.tar.gz
+    URL_HASH SHA256=f72d39e3c39610b6901e391b140aa69b51e0eb99216939ed5e547b5dad03afb1
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+  )
+  FetchContent_MakeAvailable(dirent)
+endif()
 
 # ------------------------------------------------------------------------------
 # Common compiler settings for project targets (matching .bazelrc)
@@ -151,13 +171,15 @@ target_include_directories(cdc_compile_options INTERFACE
   ${CMAKE_SOURCE_DIR}
   ${CMAKE_BINARY_DIR}/generated
 )
+target_compile_definitions(cdc_compile_options INTERFACE
+  CDC_BUILD_VERSION=DEV
+)
 if(MSVC)
   target_compile_definitions(cdc_compile_options INTERFACE
     UNICODE
     _UNICODE
     NOMINMAX
     _CRT_SECURE_NO_WARNINGS
-    CDC_BUILD_VERSION=DEV
   )
   target_compile_options(cdc_compile_options INTERFACE
     /W4
@@ -219,7 +241,6 @@ set(COMMON_SRCS
   common/path.cc
   common/path_filter.cc
   common/port_range_parser.cc
-  common/remote_util.cc
   common/semaphore.cc
   common/server_socket.cc
   common/socket.cc
@@ -235,6 +256,7 @@ if(WIN32)
     common/file_watcher_win.cc
     common/port_manager_win.cc
     common/process_win.cc
+    common/remote_util.cc
     common/scoped_handle_win.cc
     common/sdk_util.cc
   )
@@ -294,90 +316,98 @@ add_executable(cdc_rsync_server
   cdc_rsync_server/main.cc
 )
 target_link_libraries(cdc_rsync_server PRIVATE cdc_rsync_server_lib)
+if(UNIX AND CMAKE_BUILD_TYPE STREQUAL "Release")
+  target_compile_options(cdc_rsync_server PRIVATE -fdata-sections -ffunction-sections)
+  target_link_options(cdc_rsync_server PRIVATE -Wl,--gc-sections -Wl,--strip-all)
+endif()
 
 # ------------------------------------------------------------------------------
-# cdc_rsync client library & executable
+# cdc_rsync client library & executable (Windows)
 # ------------------------------------------------------------------------------
 
-add_library(cdc_rsync_client_lib STATIC
-  cdc_rsync/cdc_rsync_client.cc
-  cdc_rsync/params.cc
-  cdc_rsync/progress_tracker.cc
-  cdc_rsync/server_arch.cc
-)
-target_link_libraries(cdc_rsync_client_lib PUBLIC
-  cdc_rsync_base
-  cdc_jsoncpp
-)
+if(WIN32)
+  add_library(cdc_rsync_client_lib STATIC
+    cdc_rsync/cdc_rsync_client.cc
+    cdc_rsync/params.cc
+    cdc_rsync/progress_tracker.cc
+    cdc_rsync/server_arch.cc
+  )
+  target_link_libraries(cdc_rsync_client_lib PUBLIC
+    cdc_rsync_base
+    cdc_jsoncpp
+  )
 
-add_executable(cdc_rsync
-  cdc_rsync/main.cc
-)
-target_link_libraries(cdc_rsync PRIVATE cdc_rsync_client_lib)
+  add_executable(cdc_rsync
+    cdc_rsync/main.cc
+  )
+  target_link_libraries(cdc_rsync PRIVATE cdc_rsync_client_lib)
+endif()
 
 # ------------------------------------------------------------------------------
 # Unit tests
 # ------------------------------------------------------------------------------
 
-add_library(cdc_test_support STATIC
-  cmake/test_main_cmake.cc
-  common/fake_socket.cc
-  common/stub_process.cc
-  common/testing_clock.cc
-)
-target_compile_definitions(cdc_test_support PRIVATE
-  CDC_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
-)
-target_link_libraries(cdc_test_support PUBLIC
-  cdc_common
-  gtest
-)
+if(WIN32)
+  add_library(cdc_test_support STATIC
+    cmake/test_main_cmake.cc
+    common/fake_socket.cc
+    common/stub_process.cc
+    common/testing_clock.cc
+  )
+  target_compile_definitions(cdc_test_support PRIVATE
+    CDC_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+  )
+  target_link_libraries(cdc_test_support PUBLIC
+    cdc_common
+    gtest
+  )
 
-add_executable(tests_common
-  common/ansi_filter_test.cc
-  common/arch_type_test.cc
-  common/buffer_test.cc
-  common/dir_iter_test.cc
-  common/errno_mapping_test.cc
-  common/file_watcher_win_test.cc
-  common/gamelet_component_test.cc
-  common/log_test.cc
-  common/path_filter_test.cc
-  common/path_test.cc
-  common/port_manager_test.cc
-  common/port_range_parser_test.cc
-  common/process_test.cc
-  common/remote_util_test.cc
-  common/sdk_util_test.cc
-  common/semaphore_test.cc
-  common/stopwatch_test.cc
-  common/thread_safe_map_test.cc
-  common/threadpool_test.cc
-  common/url_test.cc
-  common/util_test.cc
-)
-target_link_libraries(tests_common PRIVATE cdc_test_support)
+  add_executable(tests_common
+    common/ansi_filter_test.cc
+    common/arch_type_test.cc
+    common/buffer_test.cc
+    common/dir_iter_test.cc
+    common/errno_mapping_test.cc
+    common/file_watcher_win_test.cc
+    common/gamelet_component_test.cc
+    common/log_test.cc
+    common/path_filter_test.cc
+    common/path_test.cc
+    common/port_manager_test.cc
+    common/port_range_parser_test.cc
+    common/process_test.cc
+    common/remote_util_test.cc
+    common/sdk_util_test.cc
+    common/semaphore_test.cc
+    common/stopwatch_test.cc
+    common/thread_safe_map_test.cc
+    common/threadpool_test.cc
+    common/url_test.cc
+    common/util_test.cc
+  )
+  target_link_libraries(tests_common PRIVATE cdc_test_support)
 
-add_executable(tests_cdc_rsync
-  cdc_rsync/file_finder_and_sender_test.cc
-  cdc_rsync/parallel_file_opener_test.cc
-  cdc_rsync/params_test.cc
-  cdc_rsync/progress_tracker_test.cc
-  cdc_rsync/server_arch_test.cc
-  cdc_rsync/zstd_stream_test.cc
-  cdc_rsync/base/cdc_interface_test.cc
-  cdc_rsync/base/message_pump_test.cc
-  cdc_rsync_server/file_deleter_and_sender_test.cc
-  cdc_rsync_server/file_diff_generator_test.cc
-  cdc_rsync_server/file_finder_test.cc
-)
-target_link_libraries(tests_cdc_rsync PRIVATE
-  cdc_rsync_client_lib
-  cdc_rsync_server_lib
-  cdc_test_support
-)
+  add_executable(tests_cdc_rsync
+    cdc_rsync/file_finder_and_sender_test.cc
+    cdc_rsync/parallel_file_opener_test.cc
+    cdc_rsync/params_test.cc
+    cdc_rsync/progress_tracker_test.cc
+    cdc_rsync/server_arch_test.cc
+    cdc_rsync/zstd_stream_test.cc
+    cdc_rsync/base/cdc_interface_test.cc
+    cdc_rsync/base/message_pump_test.cc
+    cdc_rsync_server/file_deleter_and_sender_test.cc
+    cdc_rsync_server/file_diff_generator_test.cc
+    cdc_rsync_server/file_finder_test.cc
+  )
+  target_link_libraries(tests_cdc_rsync PRIVATE
+    cdc_rsync_client_lib
+    cdc_rsync_server_lib
+    cdc_test_support
+  )
 
-add_executable(tests_fastcdc
-  fastcdc/fastcdc_test.cc
-)
-target_link_libraries(tests_fastcdc PRIVATE cdc_test_support)
+  add_executable(tests_fastcdc
+    fastcdc/fastcdc_test.cc
+  )
+  target_link_libraries(tests_fastcdc PRIVATE cdc_test_support)
+endif()

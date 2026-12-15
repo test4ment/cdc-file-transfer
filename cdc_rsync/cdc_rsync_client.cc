@@ -14,6 +14,8 @@
 
 #include "cdc_rsync/cdc_rsync_client.h"
 
+#include <atomic>
+
 #include "absl/strings/str_format.h"
 #include "absl/strings/str_split.h"
 #include "cdc_rsync/base/cdc_interface.h"
@@ -63,18 +65,25 @@ class PullPatchTask : public Task {
  public:
   PullPatchTask(const std::string& base_filepath,
                 const std::string& target_filepath, const ChangedFileInfo& file,
-                CdcInterface* cdc, ProgressTracker* progress)
+                CdcInterface* cdc, ProgressTracker* progress,
+                std::atomic<bool>* abort_patching)
       : base_filepath_(base_filepath),
         target_filepath_(target_filepath),
         file_(file),
         cdc_(cdc),
         progress_(progress),
+        abort_patching_(abort_patching),
         need_intermediate_file_(target_filepath_ == base_filepath_),
         patched_filepath_(target_filepath_ == base_filepath_
                               ? base_filepath_ + kIntermediatePathSuffix
                               : target_filepath_) {}
 
-  ~PullPatchTask() override = default;
+  ~PullPatchTask() override {
+    if (patched_fp_) {
+      fclose(patched_fp_);
+      patched_fp_ = nullptr;
+    }
+  }
 
   PullPatchTask(const PullPatchTask&) = delete;
   PullPatchTask& operator=(const PullPatchTask&) = delete;
@@ -99,10 +108,15 @@ class PullPatchTask : public Task {
 
  private:
   void Patch() {
+    if (abort_patching_->load(std::memory_order_acquire)) {
+      status_ = absl::CancelledError("Previous patch task failed");
+      return;
+    }
     progress_->StartSync(file_.filepath, file_.client_size, file_.server_size);
     absl::StatusOr<FILE*> patched_fp = path::OpenFile(patched_filepath_, "wb");
     if (!patched_fp.ok()) {
       status_ = patched_fp.status();
+      abort_patching_->store(true, std::memory_order_release);
       progress_->Finish();
       return;
     }
@@ -111,6 +125,8 @@ class PullPatchTask : public Task {
         cdc_->ReceiveDiffAndPatch(base_filepath_, patched_fp_, &is_executable_);
     if (status_.ok()) {
       progress_->ReportSyncProgress(file_.client_size, file_.server_size);
+    } else {
+      abort_patching_->store(true, std::memory_order_release);
     }
     progress_->Finish();
   }
@@ -163,6 +179,7 @@ class PullPatchTask : public Task {
   const ChangedFileInfo file_;
   CdcInterface* const cdc_;
   ProgressTracker* const progress_;
+  std::atomic<bool>* const abort_patching_;
   const bool need_intermediate_file_ = false;
   const std::string patched_filepath_;
 
@@ -184,7 +201,12 @@ class PullFinalizeCopiedFileTask : public Task {
         filepath_(std::move(filepath)),
         is_executable_(is_executable),
         status_(status) {}
-  ~PullFinalizeCopiedFileTask() override = default;
+  ~PullFinalizeCopiedFileTask() override {
+    if (fp_) {
+      fclose(fp_);
+      fp_ = nullptr;
+    }
+  }
 
   PullFinalizeCopiedFileTask(const PullFinalizeCopiedFileTask&) = delete;
   PullFinalizeCopiedFileTask& operator=(const PullFinalizeCopiedFileTask&) =
@@ -195,6 +217,7 @@ class PullFinalizeCopiedFileTask : public Task {
   void ThreadRun(IsCancelledPredicate /*is_cancelled*/) override {
     assert(fp_);
     fclose(fp_);
+    fp_ = nullptr;
 
     if (!status_.ok()) {
       status_ = WrapStatus(status_, "Failed to write file %s", filepath_);
@@ -222,7 +245,7 @@ class PullFinalizeCopiedFileTask : public Task {
   }
 
  private:
-  FILE* const fp_ = nullptr;
+  FILE* fp_ = nullptr;
   const FileInfo file_;
   const std::string filepath_;
   const bool is_executable_;
@@ -300,6 +323,10 @@ CdcRsyncClient::CdcRsyncClient(const Options& options,
 CdcRsyncClient::~CdcRsyncClient() {
   message_pump_.StopMessagePump();
   socket_.Disconnect();
+  // Stop child processes before destroying members accessed by their
+  // stdout/stderr background callbacks (server_output_, server_error_, etc.).
+  server_process_.reset();
+  port_forwarding_process_.reset();
 }
 
 absl::Status CdcRsyncClient::Run() {
@@ -1264,7 +1291,7 @@ absl::Status CdcRsyncClient::RemoveExtraneousLocalFilesAndDirs() {
 absl::Status CdcRsyncClient::CreateMissingLocalDirs() {
   for (const DirInfo& dir : pull_diff_.missing_dirs) {
     std::string dirpath = path::Join(local_destination_, dir.filepath);
-    if (path::Exists(dirpath)) {
+    if (path::FileExists(dirpath)) {
       RETURN_IF_ERROR(
           path::RemoveFile(dirpath),
           "Failed to remove file '%s' before creating folder '%s'", dirpath,
@@ -1453,8 +1480,12 @@ absl::Status CdcRsyncClient::SendSignaturesAndReceiveDelta() {
 
   CdcInterface cdc(&message_pump_);
 
-  Threadpool patch_pool(1);
+  std::atomic<bool> abort_patching{false};
+  // Declare finalize_pool before patch_pool so patch_pool always shuts down
+  // and joins before finalize_pool is destroyed (patch_pool's callback
+  // references finalize_pool).
   Threadpool finalize_pool(kNumFinalizerThreads);
+  Threadpool patch_pool(1);
 
   patch_pool.SetTaskCompletedCallback(
       [&finalize_pool](std::unique_ptr<Task> task) {
@@ -1462,8 +1493,30 @@ absl::Status CdcRsyncClient::SendSignaturesAndReceiveDelta() {
         finalize_pool.WaitForQueuedTasksAtMost(kMaxQueueSize);
       });
 
+  absl::Status first_patch_error;
+  auto drain_completed_tasks = [&finalize_pool, &first_patch_error]() {
+    for (std::unique_ptr<Task> task = finalize_pool.TryGetCompletedTask();
+         task != nullptr; task = finalize_pool.TryGetCompletedTask()) {
+      const auto* patch_task = static_cast<PullPatchTask*>(task.get());
+      const std::string& task_path = patch_task->File().filepath;
+      if (!patch_task->Status().ok()) {
+        if (first_patch_error.ok() ||
+            (absl::IsCancelled(first_patch_error) &&
+             !absl::IsCancelled(patch_task->Status()))) {
+          first_patch_error = WrapStatus(
+              patch_task->Status(), "Failed to patch file '%s'", task_path);
+        }
+      } else {
+        LOG_INFO("Finished patching file %s", task_path.c_str());
+      }
+    }
+  };
+
   for (uint32_t server_index = 0; server_index < pull_diff_.changed_files.size();
        ++server_index) {
+    if (abort_patching.load(std::memory_order_acquire)) {
+      break;
+    }
     const ChangedFileInfo& file = pull_diff_.changed_files[server_index];
     std::string base_filepath = path::Join(
         file.base_dir ? file.base_dir : local_destination_, file.filepath);
@@ -1480,24 +1533,20 @@ absl::Status CdcRsyncClient::SendSignaturesAndReceiveDelta() {
     RETURN_IF_ERROR(cdc.CreateAndSendSignature(base_filepath));
 
     patch_pool.QueueTask(std::make_unique<PullPatchTask>(
-        base_filepath, target_filepath, file, &cdc, &progress_));
+        base_filepath, target_filepath, file, &cdc, &progress_,
+        &abort_patching));
 
-    if (server_index + 1 == pull_diff_.changed_files.size()) {
-      patch_pool.Wait();
-      finalize_pool.Wait();
+    drain_completed_tasks();
+    if (!first_patch_error.ok()) {
+      break;
     }
+  }
 
-    for (std::unique_ptr<Task> task = finalize_pool.TryGetCompletedTask();
-         task != nullptr; task = finalize_pool.TryGetCompletedTask()) {
-      const auto* patch_task = static_cast<PullPatchTask*>(task.get());
-      const std::string& task_path = patch_task->File().filepath;
-      if (!patch_task->Status().ok()) {
-        finalize_pool.Wait();
-        return WrapStatus(patch_task->Status(), "Failed to patch file '%s'",
-                          task_path);
-      }
-      LOG_INFO("Finished patching file %s", task_path.c_str());
-    }
+  patch_pool.Wait();
+  finalize_pool.Wait();
+  drain_completed_tasks();
+  if (!first_patch_error.ok()) {
+    return first_patch_error;
   }
 
   if (options_.compress) {

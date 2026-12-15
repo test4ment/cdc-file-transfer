@@ -351,6 +351,13 @@ TEST_F(ParamsTest, ParsePullRejectsEmptyRemoteSourcePath) {
   ExpectError("Missing remote source path");
 }
 
+TEST_F(ParamsTest, ParsePullRejectsLeadingColonWithoutHost) {
+  const char* argv[] = {"cdc_rsync.exe", ":C:\\src", "C:\\dst", NULL};
+  EXPECT_FALSE(
+      Parse(static_cast<int>(std::size(argv)) - 1, argv, &parameters_));
+  ExpectError("Missing remote host");
+}
+
 TEST_F(ParamsTest, ParseWithoutParametersFailsOnMissingSourceAndDestination) {
   const char* argv[] = {"cdc_rsync.exe", NULL};
   EXPECT_FALSE(

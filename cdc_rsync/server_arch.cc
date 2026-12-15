@@ -89,6 +89,12 @@ ServerArch ServerArch::GuessFromDestination(const std::string& destination) {
     return ServerArch(ArchType::kWindows_x86_64, /*is_guess=*/true);
   }
 
+  // Path starting with %VAR% -> Windows.
+  if (absl::StartsWith(destination, "%")) {
+    LOG_DEBUG("Guessed server arch type Windows based on env var prefix");
+    return ServerArch(ArchType::kWindows_x86_64, /*is_guess=*/true);
+  }
+
   // Path with only / -> Linux.
   if (absl::StrContains(destination, "/") &&
       !absl::StrContains(destination, "\\")) {
@@ -100,12 +106,6 @@ ServerArch ServerArch::GuessFromDestination(const std::string& destination) {
   if (absl::StrContains(destination, "\\") &&
       !absl::StrContains(destination, "/")) {
     LOG_DEBUG("Guessed server arch type Windows based on backslashes");
-    return ServerArch(ArchType::kWindows_x86_64, /*is_guess=*/true);
-  }
-
-  // Path starting with %VAR% -> Windows.
-  if (absl::StartsWith(destination, "%")) {
-    LOG_DEBUG("Guessed server arch type Windows based on env var prefix");
     return ServerArch(ArchType::kWindows_x86_64, /*is_guess=*/true);
   }
 

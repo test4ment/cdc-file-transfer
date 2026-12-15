@@ -79,7 +79,12 @@ class PatchTask : public Task {
                               ? base_filepath_ + kIntermediatePathSuffix
                               : target_filepath_) {}
 
-  virtual ~PatchTask() = default;
+  ~PatchTask() override {
+    if (patched_fp_) {
+      fclose(patched_fp_);
+      patched_fp_ = nullptr;
+    }
+  }
 
   PatchTask(const PatchTask& other) = delete;
   PatchTask& operator=(const PatchTask& other) = delete;
@@ -206,7 +211,12 @@ class FinalizeCopiedFileTask : public Task {
         filepath_(std::move(filepath)),
         is_executable_(is_executable),
         status_(status) {}
-  virtual ~FinalizeCopiedFileTask() = default;
+  ~FinalizeCopiedFileTask() override {
+    if (fp_) {
+      fclose(fp_);
+      fp_ = nullptr;
+    }
+  }
 
   FinalizeCopiedFileTask(const FinalizeCopiedFileTask& other) = delete;
   FinalizeCopiedFileTask& operator=(const FinalizeCopiedFileTask& other) =
@@ -218,6 +228,7 @@ class FinalizeCopiedFileTask : public Task {
   void ThreadRun(IsCancelledPredicate is_cancelled) override {
     assert(fp_);
     fclose(fp_);
+    fp_ = nullptr;
 
     if (!status_.ok()) {
       // Writing the file failed, nothing to finalize.
@@ -248,7 +259,7 @@ class FinalizeCopiedFileTask : public Task {
   }
 
  private:
-  FILE* const fp_ = nullptr;
+  FILE* fp_ = nullptr;
   const FileInfo file_;
   const std::string filepath_;
   const bool is_executable_;
@@ -286,7 +297,8 @@ absl::Status ExpandPullSourcePath(std::string* source) {
 #else
   std::string base = path::BaseName(*source);
   if (base.find('*') != std::string::npos ||
-      base.find('?') != std::string::npos) {
+      base.find('?') != std::string::npos ||
+      base.find('[') != std::string::npos) {
     std::string dir = path::DirName(*source);
     if (!dir.empty()) {
       RETURN_IF_ERROR(path::ExpandPathVariables(&dir));
@@ -366,7 +378,7 @@ absl::Status CdcRsyncServer::Sync() {
     return WrapStatus(status, "Failed to receive options");
   }
 
-  if (pull_) {
+  if (pull_.load(std::memory_order_relaxed)) {
     return PullSync();
   }
 
@@ -461,18 +473,25 @@ absl::Status CdcRsyncServer::HandleSetOptions() {
   relative_ = request.relative();
   dry_run_ = request.dry_run();
   existing_ = request.existing();
-  pull_ = request.pull();
+  const bool pull = request.pull();
+  pull_.store(pull, std::memory_order_release);
   copy_dest_ = request.copy_dest();
   sources_dir_ = request.sources_dir();
   sources_.assign(request.sources().begin(), request.sources().end());
 
-  if (pull_) {
+  if (pull) {
     if (!sources_dir_.empty()) {
       path::FixPathSeparators(&sources_dir_);
       status = path::ExpandPathVariables(&sources_dir_);
       if (!status.ok()) {
         return WrapStatus(status, "Failed to expand sources_dir '%s'",
                           sources_dir_);
+      }
+      if (!path::DirExists(sources_dir_)) {
+        return absl::NotFoundError(absl::StrFormat(
+            "The source '%s' must be an existing directory for the "
+            "--files-from option",
+            sources_dir_));
       }
       path::EnsureEndsWithPathSeparator(&sources_dir_);
     } else {
@@ -653,7 +672,7 @@ absl::Status CdcRsyncServer::CreateMissingDirs() {
     std::string path = path::Join(destination_, dir.filepath);
     std::error_code error_code;
     // A file with the same name already exists.
-    if (path::Exists(path)) {
+    if (path::FileExists(path)) {
       assert(!diff_.extraneous_files.empty());
       absl::Status status = path::RemoveFile(path);
       if (!status.ok()) {
@@ -861,8 +880,11 @@ absl::Status CdcRsyncServer::SyncChangedFiles() {
   // PATCHER THREAD:    Receive diffs from client and create patch file.
   //                    Only reads from the socket.
   // FINALIZER THREADS: Close patched files and finalize them.
-  Threadpool patch_pool(1);
+  // Declare finalize_pool before patch_pool so patch_pool shuts down and joins
+  // before finalize_pool is destroyed (patch_pool's callback references
+  // finalize_pool).
   Threadpool finalize_pool(kNumFinalizerThreads);
+  Threadpool patch_pool(1);
 
   // Forward finished patch task immediately to finalize pool.
   patch_pool.SetTaskCompletedCallback(
@@ -914,6 +936,7 @@ absl::Status CdcRsyncServer::SyncChangedFiles() {
       if (!patch_task->Status().ok()) {
         // Close and finish files that have already been synced, so we don't
         // discard several already synced files because one failed.
+        patch_pool.Shutdown();
         finalize_pool.Wait();
         return WrapStatus(patch_task->Status(), "Failed to patch file '%s'",
                           task_path);
@@ -1197,39 +1220,13 @@ absl::Status CdcRsyncServer::StopCompressionStream() {
 }
 
 void CdcRsyncServer::Thread_OnPackageReceived(PacketType type) {
-  if (pull_ || type != PacketType::kToggleCompression) {
+  if (type != PacketType::kToggleCompression ||
+      pull_.load(std::memory_order_acquire)) {
     return;
   }
 
   // Turn on decompression (push mode only).
   message_pump_->RedirectInput(std::make_unique<UnzstdStream>(socket_.get()));
-}
-
-class NoopCdcProgress : public ReportCdcProgress {
- public:
-  void ReportSyncProgress(size_t /*num_client_bytes_processed*/,
-                          size_t /*num_server_bytes_processed*/) override {}
-};
-
-// Expands path variables in a pull source pattern without letting Linux
-// wordexp() fail on wildcards like "*.txt".
-absl::Status ExpandPullSourcePath(std::string* source) {
-  path::FixPathSeparators(source);
-#if PLATFORM_WINDOWS
-  return path::ExpandPathVariables(source);
-#else
-  std::string base = path::BaseName(*source);
-  if (base.find('*') != std::string::npos ||
-      base.find('?') != std::string::npos) {
-    std::string dir = path::DirName(*source);
-    if (!dir.empty()) {
-      RETURN_IF_ERROR(path::ExpandPathVariables(&dir));
-      *source = path::Join(dir, base);
-    }
-    return absl::OkStatus();
-  }
-  return path::ExpandPathVariables(source);
-#endif
 }
 
 }  // namespace cdc_ft

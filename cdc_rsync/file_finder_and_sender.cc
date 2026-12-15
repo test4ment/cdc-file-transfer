@@ -129,6 +129,14 @@ absl::Status FileFinderAndSender::FindAndSendFiles(std::string source) {
 
   // Combine |source| and |sources_dir_| if present.
   std::string full_source = GetFullSource(source, sources_dir_);
+#if !PLATFORM_WINDOWS
+  // Collapse repeated trailing slashes (e.g. "/dir//" -> "/dir/") so
+  // |base_dir_| matches nftw()'s normalized directory prefix.
+  while (full_source.size() > 1 && full_source.back() == '/' &&
+         full_source[full_source.size() - 2] == '/') {
+    full_source.pop_back();
+  }
+#endif
 
   // Get the part of the path to remove before sending it to the server.
   base_dir_ = GetBaseDir(full_source, sources_dir_, relative_);
@@ -177,18 +185,35 @@ absl::Status FileFinderAndSender::FindAndSendFiles(std::string source) {
     std::string pattern = path::BaseName(full_source);
     if (pattern.find('*') != std::string::npos ||
         pattern.find('?') != std::string::npos) {
-      std::string search_dir = path::DirName(full_source);
-      if (search_dir.empty()) search_dir = ".";
+      std::string dir_part = path::DirName(full_source);
+      const bool implicit_dot = dir_part.empty();
+      std::string search_dir = implicit_dot ? "./" : dir_part;
       path::EnsureEndsWithPathSeparator(&search_dir);
       auto filtered_handler = [&](std::string dir, std::string filename,
                                   int64_t modified_time, uint64_t size,
                                   bool is_directory) -> absl::Status {
-        if (!is_directory && !internal::IsMatch(pattern, filename)) {
+        bool match = (pattern == "*");
+        if (!match) {
+          // If inside a top-level directory that matched |pattern|, include
+          // all entries beneath it.
+          if (dir.size() > search_dir.size() &&
+              absl::StartsWith(dir, search_dir)) {
+            size_t sep = dir.find('/', search_dir.size());
+            if (sep != std::string::npos) {
+              std::string top_dir =
+                  dir.substr(search_dir.size(), sep - search_dir.size());
+              match = internal::IsMatch(pattern, top_dir);
+            }
+          }
+          if (!match) {
+            match = internal::IsMatch(pattern, filename);
+          }
+        }
+        if (!match) {
           return absl::OkStatus();
         }
-        if (is_directory && dir == search_dir &&
-            !internal::IsMatch(pattern, filename)) {
-          return absl::OkStatus();
+        if (implicit_dot && absl::StartsWith(dir, "./")) {
+          dir.erase(0, 2);
         }
         return handler(std::move(dir), std::move(filename), modified_time, size,
                        is_directory);
@@ -242,6 +267,11 @@ absl::Status FileFinderAndSender::HandleFoundFileOrDir(std::string dir,
                                                        int64_t modified_time,
                                                        uint64_t size,
                                                        bool is_directory) {
+  if (dir.size() < base_dir_.size()) {
+    return absl::InternalError(absl::StrFormat(
+        "Found directory '%s' does not match base directory '%s'", dir,
+        base_dir_));
+  }
   std::string relative_dir = dir.substr(base_dir_.size());
 
   // Is the path excluded? Check IsEmpty() first to save the path::Join()

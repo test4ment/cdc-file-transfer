@@ -241,14 +241,16 @@ TEST_F(PathTest, ExpandPathVariables) {
   EXPECT_OK(path::ExpandPathVariables(&path));
   EXPECT_EQ(path, "%unrelated%\\fOo") << path;
 
+  std::string user_profile;
+  ASSERT_OK(path::GetEnv("USERPROFILE", &user_profile));
+
   path = "~";
   EXPECT_OK(path::ExpandPathVariables(&path));
-  EXPECT_TRUE(absl::StartsWith(path, "C:\\Users\\")) << path;
+  EXPECT_EQ(path, user_profile);
 
   path = "~\\fOo";
   EXPECT_OK(path::ExpandPathVariables(&path));
-  EXPECT_TRUE(absl::StartsWith(path, "C:\\Users\\")) << path;
-  EXPECT_TRUE(absl::EndsWith(path, "\\fOo")) << path;
+  EXPECT_EQ(path, user_profile + "\\fOo");
 #else
   std::string path = u8"fooU0001F964";
   EXPECT_OK(path::ExpandPathVariables(&path));
@@ -257,6 +259,17 @@ TEST_F(PathTest, ExpandPathVariables) {
   path = "~/foo";
   EXPECT_OK(path::ExpandPathVariables(&path));
   EXPECT_TRUE(absl::StrContains(path, "home")) << path;
+
+  std::string home;
+  if (path::GetEnv("HOME", &home).ok() && !home.empty()) {
+    path = "$HOME/nothing 4.0/sub (1)";
+    EXPECT_OK(path::ExpandPathVariables(&path));
+    EXPECT_EQ(path, home + "/nothing 4.0/sub (1)");
+
+    path = "${HOME}/nothing 4.0/sub";
+    EXPECT_OK(path::ExpandPathVariables(&path));
+    EXPECT_EQ(path, home + "/nothing 4.0/sub");
+  }
 
   path = "*";
   EXPECT_ERROR_MSG(InvalidArgument, "multiple results",

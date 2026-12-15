@@ -17,6 +17,7 @@
 #ifndef CDC_RSYNC_SERVER_CDC_RSYNC_SERVER_H_
 #define CDC_RSYNC_SERVER_CDC_RSYNC_SERVER_H_
 
+#include <atomic>
 #include <memory>
 #include <string>
 #include <vector>
@@ -117,8 +118,8 @@ class CdcRsyncServer {
   // The order determines the correct destruction order, so keep it!
   std::unique_ptr<SocketFinalizer> socket_finalizer_;
   std::unique_ptr<ServerSocket> socket_;
-  std::unique_ptr<MessagePump> message_pump_;
   std::unique_ptr<ZstdStream> compression_stream_;
+  std::unique_ptr<MessagePump> message_pump_;
 
   std::string destination_;
 
@@ -133,7 +134,7 @@ class CdcRsyncServer {
   bool relative_ = false;
   bool dry_run_ = false;
   bool existing_ = false;
-  bool pull_ = false;
+  std::atomic<bool> pull_{false};
   std::string copy_dest_;
   std::vector<std::string> sources_;
   std::string sources_dir_;

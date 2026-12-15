@@ -424,7 +424,11 @@ bool ParseRemoteHost(std::vector<std::string>* sources,
   std::string source_user_host;
   for (std::string& source : *sources) {
     // Support rsync shorthand ":path" for additional sources on the same host.
-    if (*pull && !source.empty() && source[0] == ':') {
+    if (!source.empty() && source[0] == ':') {
+      if (!*pull) {
+        PrintError("Missing remote host in source '%s'", source);
+        return false;
+      }
       source = source.substr(1);
       if (source.empty()) {
         PrintError("Missing remote source path");

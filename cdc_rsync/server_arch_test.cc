@@ -61,6 +61,8 @@ TEST(ServerArchTest, GuessesWindowsIfPathStartsWithEnvVar) {
             kWindows);
   EXPECT_EQ(ServerArch::GuessFromDestination("%TEMP%\\dest").GetType(),
             kWindows);
+  EXPECT_EQ(ServerArch::GuessFromDestination("%USERPROFILE%/Desktop").GetType(),
+            kWindows);
 }
 
 TEST(ServerArchTest, GuessesLinuxByDefault) {

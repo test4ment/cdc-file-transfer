@@ -190,6 +190,11 @@ if(MSVC)
     /wd4018 /wd4100 /wd4101 /wd4127 /wd4146 /wd4244 /wd4245 /wd4267 /wd4389
     /wd4456 /wd4457 /wd4458 /wd4459 /wd4505 /wd4702 /wd4834 /wd4996
   )
+elseif(UNIX AND CMAKE_BUILD_TYPE STREQUAL "Release")
+  target_compile_options(cdc_compile_options INTERFACE
+    -fdata-sections
+    -ffunction-sections
+  )
 endif()
 
 # ------------------------------------------------------------------------------
@@ -317,7 +322,6 @@ add_executable(cdc_rsync_server
 )
 target_link_libraries(cdc_rsync_server PRIVATE cdc_rsync_server_lib)
 if(UNIX AND CMAKE_BUILD_TYPE STREQUAL "Release")
-  target_compile_options(cdc_rsync_server PRIVATE -fdata-sections -ffunction-sections)
   target_link_options(cdc_rsync_server PRIVATE -Wl,--gc-sections -Wl,--strip-all)
 endif()
 

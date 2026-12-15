@@ -9,7 +9,7 @@ to split up files into chunks.
 ## Fork
 
 The first and only reason for this fork is to implement remote windows file transfer.
-Also, built version in lies in releases.
+Also, you can find linux/windows binaries in releases!
 
 ## History
 
